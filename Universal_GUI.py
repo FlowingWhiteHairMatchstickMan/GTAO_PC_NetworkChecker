@@ -1,20 +1,35 @@
-import sys
+from __future__ import annotations
+
+import base64
+import ctypes
+import datetime as _datetime
+import json
 import os
+import queue
+import re
+import shutil
 import socket
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
-import psutil
-import requests
+import uuid
+import warnings
+from collections import deque, defaultdict
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Protocol
+
 import ipaddress
 import multiprocessing
+import psutil
 import pydivert
-import queue
-import subprocess
-import warnings
-import shutil
-import json
-from collections import deque, defaultdict
+import requests
+import win32api
+import win32crypt
+import win32security
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -24,21 +39,115 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QGroupBox, QFormLayout, QLineEdit,
                              QTextEdit, QComboBox, QDialog, QMenu, QSystemTrayIcon,
                              QDialogButtonBox, QCheckBox, QStackedWidget, QFrame, QSizePolicy,
-                             QStyle, QToolButton, QAbstractButton)
+                             QStyle, QToolButton, QAbstractButton, QRadioButton,
+                             QKeySequenceEdit)
 from PySide6.QtCore import (Qt, QTimer, Signal, QThread, QEvent, QSize, QPoint, QPointF, QRect, QRectF,
                             QPropertyAnimation, QParallelAnimationGroup, QEasingCurve)
 from PySide6.QtGui import (QColor, QBrush, QFont, QIcon, QAction, QGuiApplication, QPalette,
                            QPainter, QPen, QPixmap, QFontDatabase, QMouseEvent, QRadialGradient,
-                           QCursor, QPainterPath, QRegion)
+                           QCursor, QPainterPath, QRegion, QKeySequence)
 
+SESSION_HOST_RESULT_KEEP = 30
+
+def _prune_session_host_results():
+    directory = Store.At("results")
+    entries = []
+    try:
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                try:
+                    if entry.is_file() and entry.name.lower().endswith(".json"):
+                        entries.append((entry.stat().st_mtime_ns, entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        return
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    removed = 0
+    for _modified, path in entries[SESSION_HOST_RESULT_KEEP:]:
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError as error:
+            print(f"[脚本主机] 清理旧操作记录失败: {error}")
+    if removed:
+        print(f"[脚本主机] 已清理 {removed} 条旧操作记录，仅保留最近 {SESSION_HOST_RESULT_KEEP} 次")
 
 # ====================== 音效初始化 ======================
 SOUND_HOTKEY_ON = "sounds/hotkey_on.wav"
 SOUND_HOTKEY_OFF = "sounds/hotkey_off.wav"
 SOUND_BLOCK_ALERT = "sounds/block_alert.wav"
 
-
 # ====================== 全局快捷键监听线程 ======================
+def _hotkey_key_to_vk(token):
+    token = token.strip()
+    if not token:
+        return None
+    lower = token.lower()
+    special = {
+        "space": 0x20, "tab": 0x09, "backspace": 0x08,
+        "return": 0x0D, "enter": 0x0D, "esc": 0x1B, "escape": 0x1B,
+        "delete": 0x2E, "del": 0x2E, "insert": 0x2D, "ins": 0x2D,
+        "home": 0x24, "end": 0x23, "pageup": 0x21, "pgup": 0x21,
+        "pagedown": 0x22, "pgdown": 0x22, "left": 0x25, "up": 0x26,
+        "right": 0x27, "down": 0x28, "print": 0x2C, "pause": 0x13,
+        "capslock": 0x14, "numlock": 0x90, "scrolllock": 0x91,
+    }
+    if lower in special:
+        return special[lower]
+    if lower.startswith("f") and lower[1:].isdigit():
+        number = int(lower[1:])
+        if 1 <= number <= 24:
+            return 0x70 + number - 1
+        return None
+    if len(token) == 1:
+        try:
+            user32: Any = ctypes.windll.user32
+            scan = user32.VkKeyScanW(ord(token))
+        except Exception:
+            return None
+        if scan == -1:
+            return None
+        return scan & 0xFF
+    return None
+
+
+def _parse_hotkey(shortcut):
+    if not shortcut:
+        return None
+    tokens = [part.strip() for part in str(shortcut).split("+")]
+    if not tokens or not tokens[-1]:
+        return None
+    key_vk = _hotkey_key_to_vk(tokens[-1])
+    if key_vk is None:
+        return None
+    modifier_groups = []
+    for token in tokens[:-1]:
+        lower = token.lower()
+        if lower == "alt":
+            modifier_groups.append((0x12, 0xA4, 0xA5))
+        elif lower in ("ctrl", "control"):
+            modifier_groups.append((0x11, 0xA2, 0xA3))
+        elif lower == "shift":
+            modifier_groups.append((0x10, 0xA0, 0xA1))
+        elif lower in ("meta", "win"):
+            modifier_groups.append((0x5B, 0x5C))
+        else:
+            return None
+    return tuple(modifier_groups), key_vk
+
+
+def _hotkey_down(spec):
+    if spec is None:
+        return False
+    modifier_groups, key_vk = spec
+    user32: Any = ctypes.windll.user32
+    for group in modifier_groups:
+        if not any(user32.GetAsyncKeyState(code) & 0x8000 for code in group):
+            return False
+    return bool(user32.GetAsyncKeyState(key_vk) & 0x8000)
+
+
 class HotkeyMonitorThread(threading.Thread):
     def __init__(self, main_window):
         super().__init__(daemon=True)
@@ -46,33 +155,38 @@ class HotkeyMonitorThread(threading.Thread):
         self.running = True
         self.solo_pressed = False
         self.lock_pressed = False
+        self._solo_shortcut = None
+        self._lock_shortcut = None
+        self._solo_spec = None
+        self._lock_spec = None
 
     def run(self):
-        import ctypes
-        VK_RMENU = 0xA5
-        VK_OEM_COMMA = 0xBC
-        VK_OEM_PERIOD = 0xBE
         while self.running:
             if not self.main_window.enable_hotkeys:
+                self.solo_pressed = False
+                self.lock_pressed = False
                 time.sleep(0.1)
                 continue
             try:
-                right_alt = ctypes.windll.user32.GetAsyncKeyState(VK_RMENU) & 0x8000
-                if right_alt:
-                    comma = ctypes.windll.user32.GetAsyncKeyState(VK_OEM_COMMA) & 0x8000
-                    if comma and not self.solo_pressed:
-                        self.solo_pressed = True
-                        self.main_window.hotkey_signal.emit('solo')
-                    elif not comma:
-                        self.solo_pressed = False
-                    period = ctypes.windll.user32.GetAsyncKeyState(VK_OEM_PERIOD) & 0x8000
-                    if period and not self.lock_pressed:
-                        self.lock_pressed = True
-                        self.main_window.hotkey_signal.emit('lock')
-                    elif not period:
-                        self.lock_pressed = False
-                else:
+                solo_shortcut = getattr(self.main_window, "hotkey_solo", "Alt+,")
+                lock_shortcut = getattr(self.main_window, "hotkey_lock", "Alt+.")
+                if solo_shortcut != self._solo_shortcut:
+                    self._solo_shortcut = solo_shortcut
+                    self._solo_spec = _parse_hotkey(solo_shortcut) or _parse_hotkey("Alt+,")
+                if lock_shortcut != self._lock_shortcut:
+                    self._lock_shortcut = lock_shortcut
+                    self._lock_spec = _parse_hotkey(lock_shortcut) or _parse_hotkey("Alt+.")
+                solo_down = _hotkey_down(self._solo_spec)
+                if solo_down and not self.solo_pressed:
+                    self.solo_pressed = True
+                    self.main_window.hotkey_signal.emit('solo')
+                elif not solo_down:
                     self.solo_pressed = False
+                lock_down = _hotkey_down(self._lock_spec)
+                if lock_down and not self.lock_pressed:
+                    self.lock_pressed = True
+                    self.main_window.hotkey_signal.emit('lock')
+                elif not lock_down:
                     self.lock_pressed = False
             except Exception as e:
                 print(f"[快捷键] 监听异常: {e}")
@@ -89,8 +203,23 @@ except ImportError:
     print("[警告] py-ip2region 库未安装，将仅使用在线API (pip install py-ip2region)")
 
 
-def ensure_persistent_cache():
+def _is_onefile_frozen() -> bool:
+    """仅 PyInstaller 单文件模式返回 True；源码运行和目录版返回 False。"""
     if not getattr(sys, 'frozen', False):
+        return False
+    bundle_dir = getattr(sys, '_MEIPASS', None)
+    if not bundle_dir:
+        return False
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    bundle_dir = os.path.abspath(bundle_dir)
+    try:
+        return os.path.commonpath([exe_dir, bundle_dir]) != exe_dir
+    except ValueError:
+        return True
+
+
+def ensure_persistent_cache():
+    if not _is_onefile_frozen():
         return
 
     exe_dir = os.path.dirname(sys.executable)
@@ -154,7 +283,7 @@ def init_custom_font():
     if not os.path.exists(path):
         print(f"[字体] 未找到字体文件: {path}，将使用系统默认字体")
         return APP_FONT_FAMILY
-    font_id = QFontDatabase.addApplicationFont(path)
+    font_id = QFontDatabase.addApplicationFont(str(path))
     if font_id >= 0:
         families = QFontDatabase.applicationFontFamilies(font_id)
         if families:
@@ -204,7 +333,8 @@ def set_dll_search_path():
                 os.add_dll_directory(d)
             else:
                 import ctypes
-                ctypes.windll.kernel32.SetDllDirectoryW(d)
+                kernel32: Any = ctypes.windll.kernel32
+                kernel32.SetDllDirectoryW(d)
             dll_path = os.path.join(d, 'WinDivert.dll')
             if os.path.exists(dll_path):
                 try:
@@ -216,7 +346,7 @@ def set_dll_search_path():
 
 # ====================== ip2region ======================
 HAS_IP2REGION = False
-ip2region_searcher = None
+ip2region_searcher: Any = None
 IP2REGION_DB_PATH = get_resource_path("ip2region.xdb")
 IP_VERSION = util.IPv4 if util else None
 
@@ -230,8 +360,9 @@ def init_ip2region():
         print(f"[ip2region] 未找到数据库文件: {IP2REGION_DB_PATH}，将使用在线API")
         return
     try:
-        util.verify_from_file(IP2REGION_DB_PATH)
-        ip2region_searcher = xdb.new_with_file_only(IP_VERSION, IP2REGION_DB_PATH)
+        util.verify_from_file(str(IP2REGION_DB_PATH))
+        ip2region_searcher = xdb.new_with_file_only(
+            IP_VERSION, str(IP2REGION_DB_PATH))
         HAS_IP2REGION = True
         print("[ip2region] 官方库初始化成功")
     except Exception as e:
@@ -371,7 +502,9 @@ def reverse_dns_lookup(ip):
         return None
 
 
-def get_rockstar_server_type(ip, domain, asn_info=None):
+def get_rockstar_server_type(
+        ip: str, domain: str | None = None,
+        asn_info: str | None = None) -> str | None:
     if ip in TRADE_SERVER_IPS:
         return "官方-交易服务器"
     elif ip in CLOUD_SAVE_SERVER_IPS:
@@ -629,7 +762,7 @@ running = True
 LOCAL_IP = ""
 
 
-def sniffer():
+def sniffer(stop_event=None):
     global raw_bytes_map, gta_ports, running
     if ":" in LOCAL_IP:
         local_ip, _ = LOCAL_IP.split(":")
@@ -649,6 +782,7 @@ def sniffer():
         s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)
         s.bind((local_ip, 0))
         s.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+        s.settimeout(0.5)
         if hasattr(socket, 'SIO_RCVALL') and psutil.WINDOWS:
             s.ioctl(socket.SIO_RCVALL, socket.RCVALL_ON)
         print(f"[嗅探器] 成功绑定到 {local_ip}")
@@ -656,7 +790,7 @@ def sniffer():
         print(f"嗅探器初始化失败: {e}，请以管理员权限运行")
         return
 
-    while running:
+    while running and not (stop_event is not None and stop_event.is_set()):
         try:
             raw = s.recvfrom(65535)[0]
             iph = struct.unpack('!BBHHHBBH4s4s', raw[0:20])
@@ -687,10 +821,16 @@ def sniffer():
             pass
 
 
-def sampler():
+def sampler(stop_event=None):
     global peers_map, raw_bytes_map, running
-    while running:
-        time.sleep(SAMPLE_INTERVAL)
+    while running and not (stop_event is not None and stop_event.is_set()):
+        if stop_event is not None:
+            if stop_event.wait(SAMPLE_INTERVAL):
+                break
+        else:
+            time.sleep(SAMPLE_INTERVAL)
+        if not running or (stop_event is not None and stop_event.is_set()):
+            break
         with data_lock:
             current_ips = list(raw_bytes_map.keys())
         for ip in current_ips:
@@ -709,9 +849,9 @@ def sampler():
                         del raw_bytes_map[ip]
 
 
-def port_scanner():
+def port_scanner(stop_event=None):
     global gta_ports, running
-    while running:
+    while running and not (stop_event is not None and stop_event.is_set()):
         tmp = set()
         try:
             for p in psutil.process_iter(['name']):
@@ -730,7 +870,10 @@ def port_scanner():
         all_ports = UDP_PORTS_TO_MONITOR.union(tmp)
         if all_ports != gta_ports:
             gta_ports = all_ports
-        time.sleep(5)
+        if stop_event is not None:
+            stop_event.wait(5)
+        else:
+            time.sleep(5)
 
 
 # ====================== 过滤器函数 ======================
@@ -814,7 +957,7 @@ def run_locked_filter(counter, msg_queue):
         print(f"战局锁过滤器启动失败: {e}")
 
 
-def run_endpoint_lock_filter(whitelist, msg_queue):
+def run_endpoint_lock_filter(whitelist, msg_queue, counter=None):
     set_dll_search_path()
     try:
         import pydivert
@@ -838,6 +981,60 @@ def run_endpoint_lock_filter(whitelist, msg_queue):
             if endpoint in whitelist:
                 w.send(packet)
             else:
+                if counter is not None:
+                    with counter.get_lock():
+                        counter.value += 1
+                ip = packet.src_addr
+                server_type = get_rockstar_server_type(ip, None, None)
+                if server_type == "官方-中转服务器":
+                    try:
+                        msg_queue.put((ip, server_type), timeout=0.1)
+                    except queue.Full:
+                        pass
+                continue
+    except Exception as e:
+        print(f"战局锁过滤器启动失败: {e}")
+
+
+def run_hybrid_lock_filter(whitelist, counter, msg_queue):
+    set_dll_search_path()
+    try:
+        import pydivert
+        filter_str = "(udp.DstPort == 6672 and udp.PayloadLength > 0) and ip"
+        w = pydivert.WinDivert(filter_str)
+        w.open()
+        print("战局锁已启动（握手包+端点白名单模式）")
+        heartbeat_sizes = {12, 18, 63}
+        matchmaking_sizes = {191, 207, 223, 239}
+        whitelist_ips = {ip for ip, _port in whitelist}
+        while True:
+            packet = w.recv()
+            if packet is None:
+                continue
+            size = len(packet.payload)
+            if not packet.is_inbound:
+                if size in matchmaking_sizes and packet.dst_addr not in whitelist_ips:
+                    with counter.get_lock():
+                        counter.value += 1
+                    ip = packet.dst_addr
+                    server_type = get_rockstar_server_type(ip, None, None)
+                    if server_type == "官方-中转服务器":
+                        try:
+                            msg_queue.put((ip, server_type), timeout=0.1)
+                        except queue.Full:
+                            pass
+                    continue
+                w.send(packet)
+                continue
+            if size in heartbeat_sizes:
+                w.send(packet)
+                continue
+            endpoint = (packet.src_addr, packet.src_port)
+            if endpoint in whitelist:
+                w.send(packet)
+            else:
+                with counter.get_lock():
+                    counter.value += 1
                 ip = packet.src_addr
                 server_type = get_rockstar_server_type(ip, None, None)
                 if server_type == "官方-中转服务器":
@@ -1569,10 +1766,9 @@ class SettingsDialog(QDialog):
         self.combo_lock_mode = QComboBox()
         self.combo_lock_mode.addItem("端点白名单战局锁", "v2")
         self.combo_lock_mode.addItem("握手包战局锁", "v1")
-        if self.main_window.hotkey_lock_mode == "v1":
-            self.combo_lock_mode.setCurrentIndex(1)
-        else:
-            self.combo_lock_mode.setCurrentIndex(0)
+        self.combo_lock_mode.addItem("握手包+端点白名单战局锁", "v3")
+        mode_index = self.combo_lock_mode.findData(self.main_window.hotkey_lock_mode)
+        self.combo_lock_mode.setCurrentIndex(mode_index if mode_index >= 0 else 0)
         mode_layout.addWidget(self.combo_lock_mode)
         g_layout.addLayout(mode_layout)
         self.chk_minimize = QCheckBox("启用最小化到系统托盘功能")
@@ -1582,17 +1778,25 @@ class SettingsDialog(QDialog):
         self.chk_block_sound.setChecked(self.main_window.enable_block_sound)
         g_layout.addWidget(self.chk_block_sound)
         layout.addWidget(group_settings)
-        group_maintain = QGroupBox("其他设置")
+
+        group_hotkeys = QGroupBox("快捷键设置")
+        hotkey_layout = QFormLayout(group_hotkeys)
+        self.hotkey_solo_edit = QKeySequenceEdit()
+        self.hotkey_lock_edit = QKeySequenceEdit()
+        if hasattr(self.hotkey_solo_edit, "setMaximumSequenceLength"):
+            self.hotkey_solo_edit.setMaximumSequenceLength(1)
+        if hasattr(self.hotkey_lock_edit, "setMaximumSequenceLength"):
+            self.hotkey_lock_edit.setMaximumSequenceLength(1)
+        self.hotkey_solo_edit.setKeySequence(QKeySequence(self.main_window.hotkey_solo))
+        self.hotkey_lock_edit.setKeySequence(QKeySequence(self.main_window.hotkey_lock))
+        hotkey_layout.addRow("卡单人战局快捷键:", self.hotkey_solo_edit)
+        hotkey_layout.addRow("战局锁快捷键:", self.hotkey_lock_edit)
+        layout.addWidget(group_hotkeys)
+
+        group_maintain = QGroupBox("自助修复")
         m_layout = QVBoxLayout(group_maintain)
         m_layout.setSpacing(2)
         m_layout.setContentsMargins(10, 10, 10, 10)
-        self.forget_ip_btn = QPushButton("忘记记住的IP地址")
-        self.forget_ip_btn.clicked.connect(self.main_window.on_forget_ip)
-        m_layout.addWidget(self.forget_ip_btn)
-        tip1 = QLabel("点击后将清除已记住的IP地址，下次启动将重新选择")
-        tip1.setStyleSheet("color: gray; font-size: 9px; padding: 0px; margin: 0px;")
-        tip1.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        m_layout.addWidget(tip1)
         self.fix_windivert_btn = QPushButton("尝试修复WinDivert驱动")
         self.fix_windivert_btn.clicked.connect(self.main_window.on_fix_windivert)
         if self.main_window.driver_available:
@@ -1608,7 +1812,7 @@ class SettingsDialog(QDialog):
         group_about = QGroupBox("关于")
         about_layout = QVBoxLayout(group_about)
         about_layout.setSpacing(4)
-        version_label = QLabel("版本号：Public V3.1")
+        version_label = QLabel("版本号：Public V3.2")
         about_layout.addWidget(version_label)
         accent_hex = get_system_accent_color().name()
         author_label = QLabel(
@@ -1628,7 +1832,6 @@ class SettingsDialog(QDialog):
         repo_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         about_layout.addWidget(repo_label)
         layout.addWidget(group_about)
-
         layout.addStretch()
         btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btn_box.accepted.connect(self.accept)
@@ -1645,16 +1848,26 @@ class SettingsDialog(QDialog):
         self.main_window.enable_minimize = self.chk_minimize.isChecked()
         self.main_window.enable_block_sound = self.chk_block_sound.isChecked()
         self.main_window.hotkey_lock_mode = self.combo_lock_mode.currentData()
+        solo_shortcut = self.hotkey_solo_edit.keySequence().toString(
+            QKeySequence.SequenceFormat.PortableText).split(", ")[0].strip()
+        lock_shortcut = self.hotkey_lock_edit.keySequence().toString(
+            QKeySequence.SequenceFormat.PortableText).split(", ")[0].strip()
+        if not _parse_hotkey(solo_shortcut):
+            solo_shortcut = "Alt+,"
+        if not _parse_hotkey(lock_shortcut):
+            lock_shortcut = "Alt+."
+        self.main_window.hotkey_solo = solo_shortcut
+        self.main_window.hotkey_lock = lock_shortcut
         self.main_window.save_settings()
-        print(f"[设置] 已保存: Hotkeys={self.main_window.enable_hotkeys}, LockMode={self.main_window.hotkey_lock_mode}")
+        print(f"[设置] 已保存: Hotkeys={self.main_window.enable_hotkeys}, LockMode={self.main_window.hotkey_lock_mode}, SoloKey={self.main_window.hotkey_solo}, LockKey={self.main_window.hotkey_lock}")
         super().accept()
 
 
 # ====================== 战局控制标签页 ======================
 class SessionControlTab(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent: "MainWindow"):
         super().__init__(parent)
-        self.parent = parent
+        self.main_window = parent
         self.session_manager = SessionManager()
         self.lock_count_timer = QTimer()
         self.lock_count_timer.timeout.connect(self.update_lock_count)
@@ -1668,6 +1881,7 @@ class SessionControlTab(QWidget):
         self.msg_queue_v2 = None
         self.start_v2_thread = None
         self.blocked_count_v2 = 0
+        self.async_filter_counter = None
         self.v2_is_starting = False
         self.start_collecting()
         self.setup_ui()
@@ -1708,7 +1922,7 @@ class SessionControlTab(QWidget):
     def refresh_theme_colors(self):
         if self.session_manager.solo_running:
             self.apply_running_style(self.solo_status_label)
-        if self.current_mode in ("v1", "v2"):
+        if self.current_mode in ("v1", "v2", "v3"):
             self.apply_running_style(self.locked_status_label)
 
     # ==================== UI 布局 ====================
@@ -1735,18 +1949,33 @@ class SessionControlTab(QWidget):
         self.locked_start_btn.clicked.connect(self.start_locked_session)
         self.locked_start_btn_v2 = QPushButton("启动端点白名单战局锁")
         self.locked_start_btn_v2.clicked.connect(self.start_locked_session_v2)
+        self.locked_start_btn_v3 = QPushButton("启动握手包+端点白名单战局锁")
+        self.locked_start_btn_v3.clicked.connect(self.start_locked_session_v3)
         self.locked_stop_btn = QPushButton("停止战局锁")
         self.locked_stop_btn.clicked.connect(self.stop_locked_session)
 
         for button in (self.solo_start_btn, self.solo_stop_btn, self.locked_start_btn,
-                       self.locked_start_btn_v2, self.locked_stop_btn):
+                       self.locked_start_btn_v2, self.locked_start_btn_v3,
+                       self.locked_stop_btn):
             button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        for button in (self.solo_start_btn, self.solo_stop_btn):
+            button.setSizePolicy(
+                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
 
-        btn_layout.addWidget(self.solo_start_btn)
-        btn_layout.addWidget(self.solo_stop_btn)
-        btn_layout.addWidget(self.locked_start_btn)
-        btn_layout.addWidget(self.locked_start_btn_v2)
-        btn_layout.addWidget(self.locked_stop_btn)
+        solo_column = QVBoxLayout()
+        solo_column.setSpacing(8)
+        solo_column.addWidget(self.solo_start_btn, 1)
+        solo_column.addWidget(self.solo_stop_btn, 1)
+        lock_column = QVBoxLayout()
+        lock_column.setSpacing(8)
+        lock_column.addWidget(self.locked_start_btn)
+        lock_column.addWidget(self.locked_start_btn_v2)
+        lock_column.addWidget(self.locked_start_btn_v3)
+        lock_column.addWidget(self.locked_stop_btn)
+        btn_layout.addLayout(solo_column, 1)
+        btn_layout.addLayout(lock_column, 1)
+        btn_group.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         layout.addWidget(btn_group)
 
         log_group = QGroupBox("操作日志")
@@ -1756,7 +1985,7 @@ class SessionControlTab(QWidget):
         log_layout.addWidget(self.log_text)
         layout.addWidget(log_group)
         tip_label = QLabel(
-            "使用建议：\n1. 先进入邀请战局。\n2. 邀请您的好友全部进入战局。\n3. 启动战局锁，此时新玩家与外挂玩家无法追入战局，但已连接的玩家不受影响。\n快捷键功能：\n按下右 ALT + ，可以快速开启关闭卡单人战局，按下右 ALT + . 可以快速开启关闭战局锁。可以在软件设置中关闭本功能。")
+            "使用建议：\n1. 先进入邀请战局。\n2. 邀请您的好友全部进入战局。\n3. 启动战局锁，此时新玩家与外挂玩家无法追入战局，但已连接的玩家不受影响。\n快捷键功能可在软件设置中自定义并开启或关闭。")
         tip_label.setWordWrap(True)
         font = tip_label.font()
         font.setPointSize(9)
@@ -1766,7 +1995,7 @@ class SessionControlTab(QWidget):
 
     # ==================== 卡单人战局 ====================
     def start_solo_session(self, bypass_msg=False):
-        if self.current_mode == 'v2':
+        if self.current_mode in ('v1', 'v2', 'v3'):
             self.stop_locked_session(bypass_msg=True)
 
         success, msg = self.session_manager.start_solo_session()
@@ -1775,11 +2004,8 @@ class SessionControlTab(QWidget):
             self.solo_status_label.setText("运行中")
             self.apply_running_style(self.solo_status_label)
             self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 卡单人战局已启动")
-            if not bypass_msg:
-                QMessageBox.information(self, "成功", msg)
         else:
-            if not bypass_msg:
-                QMessageBox.warning(self, "警告", msg)
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 卡单人战局启动失败: {msg}")
 
     def stop_solo_session(self, bypass_msg=False):
         success, msg = self.session_manager.stop_solo_session()
@@ -1788,15 +2014,12 @@ class SessionControlTab(QWidget):
             self.solo_status_label.setText("未启动")
             self.solo_status_label.setStyleSheet("")
             self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 卡单人战局已停止")
-            if not bypass_msg:
-                QMessageBox.information(self, "成功", msg)
         else:
-            if not bypass_msg:
-                QMessageBox.warning(self, "警告", msg)
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 卡单人战局停止失败: {msg}")
 
     # ==================== 战局锁方式一 ====================
     def start_locked_session(self, bypass_msg=False):
-        if self.current_mode == 'v2':
+        if self.current_mode in ('v2', 'v3'):
             self.stop_locked_session(bypass_msg=True)
         if self.current_mode == 'solo':
             self.stop_solo_session(bypass_msg=True)
@@ -1809,20 +2032,18 @@ class SessionControlTab(QWidget):
             self.locked_block_count_label.setText("0")
             self.lock_count_timer.start(50)
             self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 握手包战局锁已启动")
-            if not bypass_msg:
-                QMessageBox.information(self, "成功", msg)
         else:
-            if not bypass_msg:
-                QMessageBox.warning(self, "警告", msg)
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 握手包战局锁启动失败: {msg}")
 
     # ==================== 战局锁方式二（异步启动） ====================
     class StartV2Thread(QThread):
-        finished_v2 = Signal(bool, str)
+        finished_v2 = Signal(bool, str, bool)
 
-        def __init__(self, parent_tab, bypass_msg=False):
+        def __init__(self, parent_tab, bypass_msg=False, mode="v2"):
             super().__init__()
             self.parent_tab = parent_tab
             self.bypass_msg = bypass_msg
+            self.mode = mode
 
         def run(self):
             try:
@@ -1834,87 +2055,117 @@ class SessionControlTab(QWidget):
                         if now - last_seen <= 5:
                             whitelist.add(endpoint)
                 msg_queue = multiprocessing.Queue()
-                proc = multiprocessing.Process(
-                    target=run_endpoint_lock_filter,
-                    args=(whitelist, msg_queue),
-                    daemon=True
-                )
+                counter = multiprocessing.Value('i', 0)
+                if self.mode == 'v3':
+                    proc = multiprocessing.Process(
+                        target=run_hybrid_lock_filter,
+                        args=(whitelist, counter, msg_queue),
+                        daemon=True
+                    )
+                else:
+                    proc = multiprocessing.Process(
+                        target=run_endpoint_lock_filter,
+                        args=(whitelist, msg_queue, counter),
+                        daemon=True
+                    )
                 proc.start()
+                whitelist_ips = sorted({ip for ip, _port in whitelist})
+                ip_lines = []
+                relay_detected = False
+                for ip in whitelist_ips:
+                    try:
+                        server_type = get_rockstar_server_type(ip, None, None)
+                    except Exception:
+                        server_type = ""
+                    if server_type == "官方-中转服务器":
+                        ip_lines.append(f"{ip} [中转]")
+                        relay_detected = True
+                    else:
+                        ip_lines.append(ip)
                 if not whitelist:
                     msg = "白名单为空，可能导致其他玩家全部掉线"
                 else:
                     msg = f"端点白名单生成，共 {len(whitelist)} 个端点"
+                if ip_lines:
+                    msg += "\n白名单IP:\n" + "\n".join(ip_lines)
 
                 self.parent_tab.filter_process_v2 = proc
                 self.parent_tab.msg_queue_v2 = msg_queue
-                self.parent_tab.current_mode = 'v2'
+                self.parent_tab.async_filter_counter = counter
+                self.parent_tab.current_mode = self.mode
                 self.parent_tab.blocked_count_v2 = 0
                 self.parent_tab.last_played_block_count = 0
-                self.finished_v2.emit(True, msg)
+                self.finished_v2.emit(True, msg, relay_detected)
             except Exception as e:
-                self.finished_v2.emit(False, f"启动失败: {e}")
+                self.finished_v2.emit(False, f"启动失败: {e}", False)
 
     def start_locked_session_v2(self, bypass_msg=False):
+        self._start_async_lock('v2', bypass_msg)
+
+    def start_locked_session_v3(self, bypass_msg=False):
+        self._start_async_lock('v3', bypass_msg)
+
+    def _start_async_lock(self, mode, bypass_msg=False):
         if self.v2_is_starting:
-            if not bypass_msg:
-                QMessageBox.warning(self, "警告", "端点白名单正在启动中，请稍候...")
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 战局锁正在启动中，请稍候...")
             return
 
         if self.current_mode == 'solo':
             self.stop_solo_session(bypass_msg=True)
-        if self.current_mode == 'v1':
+        if self.current_mode in ('v1', 'v2', 'v3'):
+            if self.current_mode == mode:
+                self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 当前战局锁模式已在运行中")
+                return
             self.stop_locked_session(bypass_msg=True)
-        if self.current_mode == 'v2':
-            if not bypass_msg:
-                QMessageBox.warning(self, "警告", "端点白名单战局锁已在运行中")
-            return
 
         self.v2_is_starting = True
+        button = self.locked_start_btn_v3 if mode == 'v3' else self.locked_start_btn_v2
         if not bypass_msg:
-            self.locked_start_btn_v2.setEnabled(False)
-            self.locked_start_btn_v2.setText("启动中...")
+            button.setEnabled(False)
+            button.setText("启动中...")
 
-        self.start_v2_thread = self.StartV2Thread(self, bypass_msg)
+        self.start_v2_thread = self.StartV2Thread(self, bypass_msg, mode)
         self.start_v2_thread.finished_v2.connect(
-            lambda s, m: self._on_start_v2_finished(s, m, bypass_msg))
+            lambda s, m, relay, mode=mode: self._on_start_v2_finished(
+                s, m, bypass_msg, mode, relay))
         self.start_v2_thread.start()
 
-    def _on_start_v2_finished(self, success, msg, bypass_msg):
+    def _on_start_v2_finished(self, success, msg, bypass_msg, mode='v2', relay_detected=False):
         self.v2_is_starting = False
-        self.locked_start_btn_v2.setEnabled(True)
-        self.locked_start_btn_v2.setText("启动端点白名单战局锁")
+        button = self.locked_start_btn_v3 if mode == 'v3' else self.locked_start_btn_v2
+        button.setEnabled(True)
+        button.setText("启动握手包+端点白名单战局锁" if mode == 'v3' else "启动端点白名单战局锁")
 
         if success:
             self.locked_status_label.setText("运行中")
             self.apply_running_style(self.locked_status_label)
             self.locked_block_count_label.setText("0")
             self.lock_count_timer.start(50)
-            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 端点白名单战局锁已启动")
+            mode_text = "握手包+端点白名单战局锁" if mode == 'v3' else "端点白名单战局锁"
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {mode_text}已启动")
             if "白名单为空" in msg:
                 self.log_text.append(f"[{time.strftime('%H:%M:%S')}] [警告] {msg}")
             else:
                 self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
-
-            if not bypass_msg:
-                QMessageBox.information(self, "成功", "端点白名单战局锁已启动")
+            if relay_detected:
+                self.log_text.append(
+                    f"[{time.strftime('%H:%M:%S')}] 检测到有中转服务器连接，当前网络战局锁防护可能会被外挂突破，请注意安全！")
         else:
             self.current_mode = None
             if not self.collector_running:
                 self.start_collecting()
-            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 端点白名单战局锁启动失败: {msg}")
-            if not bypass_msg:
-                QMessageBox.critical(self, "错误", f"启动失败: {msg}")
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 战局锁启动失败: {msg}")
 
         self.start_v2_thread = None
 
-    # ==================== 停止战局锁（统一） ====================
+    # ==================== 停止战局锁  ====================
     def stop_locked_session(self, bypass_msg=False):
         if self.current_mode is None or self.current_mode == 'solo':
-            if not bypass_msg:
-                QMessageBox.warning(self, "警告", "当前没有运行中的战局锁")
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 当前没有运行中的战局锁")
             return
 
-        if self.current_mode == 'v1':
+        mode = self.current_mode
+        if mode == 'v1':
             success, msg = self.session_manager.stop_locked_session()
             if success:
                 self.locked_status_label.setText("未启动")
@@ -1922,13 +2173,10 @@ class SessionControlTab(QWidget):
                 self.lock_count_timer.stop()
                 self.locked_block_count_label.setText("-")
                 self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 握手包战局锁已停止")
-                if not bypass_msg:
-                    QMessageBox.information(self, "成功", msg)
             else:
-                if not bypass_msg:
-                    QMessageBox.warning(self, "警告", msg)
+                self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 握手包战局锁停止失败: {msg}")
                 return
-        elif self.current_mode == 'v2':
+        elif mode in ('v2', 'v3'):
             if self.filter_process_v2 is not None:
                 if self.filter_process_v2.is_alive():
                     self.filter_process_v2.terminate()
@@ -1938,14 +2186,14 @@ class SessionControlTab(QWidget):
                     self.filter_process_v2.join(0.5)
             self.filter_process_v2 = None
             self.msg_queue_v2 = None
+            self.async_filter_counter = None
             self.blocked_count_v2 = 0
             self.locked_status_label.setText("未启动")
             self.locked_status_label.setStyleSheet("")
             self.lock_count_timer.stop()
             self.locked_block_count_label.setText("-")
-            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] 端点白名单战局锁已停止")
-            if not bypass_msg:
-                QMessageBox.information(self, "成功", "端点白名单战局锁已停止")
+            mode_text = "握手包+端点白名单战局锁" if mode == 'v3' else "端点白名单战局锁"
+            self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {mode_text}已停止")
 
         self.current_mode = None
         if not self.collector_running:
@@ -1977,7 +2225,7 @@ class SessionControlTab(QWidget):
                         count += 1
                     except queue.Empty:
                         break
-        elif self.current_mode == 'v2':
+        elif self.current_mode in ('v2', 'v3'):
             msg_queue = self.msg_queue_v2
             if msg_queue:
                 count = 0
@@ -1990,18 +2238,202 @@ class SessionControlTab(QWidget):
                             self.log_text.append(f"[{timestamp}] 已阻止此IP连接：{ip} [中转]")
                         else:
                             self.log_text.append(f"[{timestamp}] 已阻止此IP连接：{ip}")
-                        self.blocked_count_v2 += 1
                         count += 1
                     except queue.Empty:
                         break
+            counter = self.async_filter_counter
+            if counter is not None:
+                self.blocked_count_v2 = int(counter.value)
             self.locked_block_count_label.setText(str(self.blocked_count_v2))
-            if self.parent.enable_block_sound and self.blocked_count_v2 > 0:
+            if self.main_window.enable_block_sound and self.blocked_count_v2 > 0:
                 if self.blocked_count_v2 % 10 == 0 and self.blocked_count_v2 != self.last_played_block_count:
-                    self.parent.play_sound(SOUND_BLOCK_ALERT)
+                    self.main_window.play_sound(SOUND_BLOCK_ALERT)
                     self.last_played_block_count = self.blocked_count_v2
 
 
+# ====================== 脚本主机锁定页面 ======================
+class ScriptHostLockPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.parent_window = parent
+        self._alive = True
+        self._busy = False
+        self._outcomes = queue.Queue()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        principle_title = QLabel("说明")
+        principle_title_font = principle_title.font()
+        principle_title_font.setBold(True)
+        principle_title.setFont(principle_title_font)
+        layout.addWidget(principle_title)
+
+        principle_text = SESSION_HOST_PRINCIPLE_TEXT
+        self.principle_label = QLabel(principle_text)
+        self.principle_label.setTextFormat(Qt.TextFormat.RichText)
+        self.principle_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.principle_label.setOpenExternalLinks(True)
+        self.principle_label.setWordWrap(True)
+        self.principle_label.setAlignment(
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.principle_label)
+
+        mode_group = QGroupBox("主机优先级档位设置")
+        mode_layout = QHBoxLayout(mode_group)
+        self.prefer_radio = QRadioButton("优先主机\n降低本机数值")
+        self.avoid_radio = QRadioButton("避让主机\n提高本机数值")
+        self.prefer_radio.setChecked(True)
+        mode_layout.addWidget(self.prefer_radio)
+        mode_layout.addWidget(self.avoid_radio)
+        layout.addWidget(mode_group)
+
+        button_layout = QHBoxLayout()
+        self.read_button = QPushButton("查看设备值")
+        self.apply_button = QPushButton("应用修改")
+        self.restore_button = QPushButton("恢复原设置")
+        self.records_button = QPushButton("查看操作记录")
+        self.read_button.clicked.connect(self._on_read)
+        self.apply_button.clicked.connect(self._on_apply)
+        self.restore_button.clicked.connect(self._on_restore)
+        self.records_button.clicked.connect(self._on_records)
+        self.buttons = [
+            self.read_button, self.apply_button,
+            self.restore_button, self.records_button,
+        ]
+        for button in self.buttons:
+            button_layout.addWidget(button)
+        layout.addLayout(button_layout)
+
+        log_group = QGroupBox("操作日志")
+        log_layout = QVBoxLayout(log_group)
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        log_layout.addWidget(self.log_text)
+        layout.addWidget(log_group, 1)
+
+        self.status_label = QLabel("选择档位后点击“应用”。")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_outcomes)
+        self._poll_timer.start(60)
+        _prune_session_host_results()
+
+    def refresh_theme_colors(self):
+        self.update()
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        enabled = not busy
+        for button in self.buttons:
+            button.setEnabled(enabled)
+        self.prefer_radio.setEnabled(enabled)
+        self.avoid_radio.setEnabled(enabled)
+
+    def _begin_work(self, message, operation):
+        if self._busy or not self._alive:
+            return
+        self._set_busy(True)
+        self.status_label.setText(message)
+
+        def worker():
+            try:
+                outcome = operation()
+            except Exception as error:
+                outcome = Outcome(
+                    Status="ERROR", Message=str(error), Success=False)
+            self._outcomes.put(outcome)
+
+        threading.Thread(target=worker, name="ScriptHostLockWorker", daemon=True).start()
+
+    def _poll_outcomes(self):
+        if not self._alive:
+            return
+        try:
+            while True:
+                self._finish(self._outcomes.get_nowait())
+        except queue.Empty:
+            pass
+
+    def _finish(self, outcome):
+        if not self._alive:
+            return
+        self._set_busy(False)
+        if outcome.Status == "READ" and outcome.Success:
+            self.status_label.setText("选择档位后点击“应用”。")
+        else:
+            self.status_label.setText(outcome.Message or "")
+        lines = [outcome.Message or ""]
+        if outcome.CurrentHash is not None:
+            lines.append("当前设备部分：" + outcome.CurrentHash)
+        if outcome.OriginalHash is not None:
+            lines.append("原设备部分：" + outcome.OriginalHash)
+        self.log_text.append("\n".join(lines))
+        _prune_session_host_results()
+
+    def _on_read(self):
+        def operation():
+            sample = FreshProbe.Run()
+            sample.RequireValid()
+            return Outcome.Create(
+                "READ", "设备值读取完成。", True, sample, None)
+        self._begin_work("正在读取设备值…", operation)
+
+    def _on_apply(self):
+        selected = "prefer" if self.prefer_radio.isChecked() else "avoid"
+        label = "优先" if selected == "prefer" else "避让"
+        message = (
+            f"应用“{label}”档位，调整 Windows 提供的设备来源，并保存原设置。\n\n"
+            "确认后由系统辅助任务执行，完成后正常启动游戏。"
+        )
+        if not IS_FROZEN:
+            message += (
+                "\n\n当前为单文件源码运行：SYSTEM 辅助任务会调用本机 Python。"
+                "请仅在可信电脑上使用，并确保原脚本、Python 安装目录与其他依赖不能被其他用户写入。"
+            )
+        if QMessageBox.question(
+                self, "应用档位", message,
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel
+        ) == QMessageBox.StandardButton.Ok:
+            self._begin_work(
+                "正在应用档位…",
+                lambda: Jobs.Launch("apply", selected))
+
+    def _on_restore(self):
+        self._begin_work(
+            "正在恢复原设置…",
+            lambda: Jobs.Launch("restore", "none"))
+
+    def _on_records(self):
+        _prune_session_host_results()
+        target = Store.At("results")
+        if os.path.isdir(target):
+            try:
+                os.startfile(target)
+            except Exception as error:
+                QMessageBox.critical(self, "操作记录", str(error))
+        else:
+            QMessageBox.information(self, "操作记录", "还没有操作记录。")
+
+
 # ====================== 主窗口 ======================
+class NicSelectorComboBox(QComboBox):
+    """展开网卡下拉列表前刷新网卡，确保新增网卡可见。"""
+
+    def __init__(self, refresh_callback: Callable[[], None], parent=None):
+        super().__init__(parent)
+        self._refresh_callback = refresh_callback
+
+    def showPopup(self) -> None:
+        try:
+            self._refresh_callback()
+        finally:
+            super().showPopup()
+
+
 class MainWindow(QMainWindow):
     hotkey_signal = Signal(str)
 
@@ -2027,6 +2459,7 @@ class MainWindow(QMainWindow):
         self.resize(1280, 760)
         self.load_settings()
         self.driver_available = check_driver_available()
+        self._pending_silent_windivert_repair = False
         if not self.driver_available:
             print("[主程序] 驱动不可用，尝试安装...")
             self.driver_available = ensure_windivert_driver()
@@ -2038,33 +2471,30 @@ class MainWindow(QMainWindow):
                                     "• 战局管理（卡单人战局、战局锁）\n"
                                     "• 加速器检测\n\n"
                                     "请尝试以下解决方法：\n"
-                                    "1. 以管理员身份重新运行本程序\n"
-                                    "2. 检查杀毒软件是否阻止了 WinDivert 驱动\n"
-                                    "3. 手动安装 WinDivert 驱动：\n"
-                                    "   https://github.com/basil00/Divert/releases")
+                                    "1.检查电脑中的杀毒软件是否阻止了本程序运行（如火绒安全软件需要关闭“漏洞驱动拦截功能”）\n"
+                                    "2.重新运行本程序尝试修复\n"
+                                    "3.若无效，稍后请在设置中手动按下“尝试修复WinDivert驱动”选项\n"
+                                    "4.若依然无效，请前往Github寻找作者反馈")
+                self._pending_silent_windivert_repair = True
             else:
                 QMessageBox.information(self, "驱动安装成功",
                                         "WinDivert 驱动已成功安装！\n\n"
                                         "所有功能现在可用。")
         global LOCAL_IP
-        LOCAL_IP = self.get_user_input_ip()
-        if not LOCAL_IP:
-            QMessageBox.critical(self, "错误", "未选择有效IP，程序退出")
-            sys.exit(1)
+        LOCAL_IP = ""
         self.base_path = get_base_path()
         self.blacklist_file = os.path.join(self.base_path, "permanent_blacklist.txt")
         self.permanent_blacklist = set()
         self.load_blacklist()
         init_ip2region()
-        threading.Thread(target=sniffer, daemon=True).start()
-        threading.Thread(target=sampler, daemon=True).start()
-        threading.Thread(target=port_scanner, daemon=True).start()
+        self._monitor_threads = []
+        self._monitor_events = []
+        self._monitor_starting = False
+        self._current_monitor_ip = ""
+        self.show_private_ip = False
         self.blocker = OnDemandBlocker()
-        self.blocker.set_local_ip(LOCAL_IP)
-        if self.driver_available and self.permanent_blacklist:
-            for ip in self.permanent_blacklist:
-                self.blocker.block_ip(ip, permanent=True)
-        elif not self.driver_available:
+        self.blocker.set_local_ip("")
+        if not self.driver_available:
             print("[主程序] 驱动不可用，阻断器未启动")
         self.proc_monitor = ProcessMonitorThread()
         self.proc_monitor.process_exited.connect(self.on_process_exited)
@@ -2083,7 +2513,6 @@ class MainWindow(QMainWindow):
         self.block_timer.timeout.connect(self.update_block_table)
         self.block_timer.start(1000)
         self.crash_detection_enabled = False
-        self.show_private_ip = False
         self._last_system_theme = get_system_theme()
         self._last_system_accent = QColor(get_system_accent_color())
         self._theme_timer = QTimer(self)
@@ -2093,6 +2522,9 @@ class MainWindow(QMainWindow):
             QGuiApplication.styleHints().colorSchemeChanged.connect(self.refresh_system_theme)
         except Exception:
             pass
+        self._init_monitor_ip_selection()
+        if self._pending_silent_windivert_repair:
+            QTimer.singleShot(300, self._silent_repair_windivert)
         QTimer.singleShot(180, self._apply_native_chrome)
         self._fade_in()
 
@@ -2127,41 +2559,185 @@ class MainWindow(QMainWindow):
     def refresh_dynamic_colors(self):
         if hasattr(self, "session_tab"):
             self.session_tab.refresh_theme_colors()
+        if hasattr(self, "script_host_tab"):
+            self.script_host_tab.refresh_theme_colors()
         if hasattr(self, "navigation_buttons"):
             self._update_nav_icons()
         if hasattr(self, "block_table"):
             self.update_block_table()
 
     # ====================== 设置与音效 ======================
+    def _resolve_config_file(self):
+        base_dir = get_base_path()
+        base_file = os.path.join(base_dir, "config.json")
+        if not _is_onefile_frozen():
+            return base_file
+        try:
+            test_file = os.path.join(base_dir, ".write_test")
+            with open(test_file, 'w') as f:
+                f.write("test")
+            os.remove(test_file)
+            return base_file
+        except Exception:
+            return os.path.join(tempfile.gettempdir(), "gtanetmonitor_config.json")
+
     def load_settings(self):
-        config_file = os.path.join(get_base_path(), "config.json")
+        self.config_file = self._resolve_config_file()
+        read_file = self.config_file
+        base_file = os.path.join(get_base_path(), "config.json")
+        if not os.path.exists(read_file) and os.path.exists(base_file):
+            read_file = base_file
+        self._first_run = not os.path.exists(read_file)
         self.settings_data = {}
-        if os.path.exists(config_file):
+        if os.path.exists(read_file):
             try:
-                with open(config_file, 'r', encoding='utf-8') as f:
+                with open(read_file, 'r', encoding='utf-8') as f:
                     self.settings_data = json.load(f)
             except Exception as e:
                 print(f"[配置] 读取 config.json 失败: {e}")
         self.enable_hotkeys = self.settings_data.get("EnableHotkeys", True)
         self.enable_hotkey_sound = self.settings_data.get("EnableHotkeySound", True)
-        self.enable_minimize = self.settings_data.get("EnableMinimize", True)
+        self.enable_minimize = self.settings_data.get("EnableMinimize", False)
         self.enable_block_sound = self.settings_data.get("EnableBlockSound", True)
         self.hotkey_lock_mode = self.settings_data.get("HotkeyLockMode", "v2")
+        if self.hotkey_lock_mode not in ("v1", "v2", "v3"):
+            self.hotkey_lock_mode = "v2"
+        self.hotkey_solo = self.settings_data.get("HotkeySolo", "Alt+,")
+        self.hotkey_lock = self.settings_data.get("HotkeyLock", "Alt+.")
         print(
-            f"[设置] 加载完成: Hotkeys={self.enable_hotkeys}, Sound={self.enable_hotkey_sound}, Min={self.enable_minimize}, BlockSound={self.enable_block_sound}, LockMode={self.hotkey_lock_mode}")
+            f"[设置] 加载完成: Hotkeys={self.enable_hotkeys}, Sound={self.enable_hotkey_sound}, Min={self.enable_minimize}, BlockSound={self.enable_block_sound}, LockMode={self.hotkey_lock_mode}, SoloKey={self.hotkey_solo}, LockKey={self.hotkey_lock}")
+        if self._first_run:
+            self.save_settings()
 
     def save_settings(self):
-        config_file = os.path.join(get_base_path(), "config.json")
         self.settings_data["EnableHotkeys"] = self.enable_hotkeys
         self.settings_data["EnableHotkeySound"] = self.enable_hotkey_sound
         self.settings_data["EnableMinimize"] = self.enable_minimize
         self.settings_data["EnableBlockSound"] = self.enable_block_sound
         self.settings_data["HotkeyLockMode"] = self.hotkey_lock_mode
+        self.settings_data["HotkeySolo"] = self.hotkey_solo
+        self.settings_data["HotkeyLock"] = self.hotkey_lock
         try:
-            with open(config_file, 'w', encoding='utf-8') as f:
+            temp_file = self.config_file + ".tmp"
+            with open(temp_file, 'w', encoding='utf-8') as f:
                 json.dump(self.settings_data, f, indent=4, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_file, self.config_file)
         except Exception as e:
             print(f"[配置] 保存 config.json 失败: {e}")
+
+    def _populate_monitor_ip_combo(self):
+        if not hasattr(self, "ip_combo"):
+            return
+        previous = self.ip_combo.blockSignals(True)
+        try:
+            selected_ip = self.ip_combo.currentData() or ""
+            self.ip_combo.clear()
+            self.ip_combo.addItem("选择监控网卡", "")
+            for name, addrs in psutil.net_if_addrs().items():
+                for addr in addrs:
+                    if addr.family == socket.AF_INET and not addr.address.startswith("127."):
+                        if self.test_ip_bindable(addr.address):
+                            self.ip_combo.addItem(name, addr.address)
+                            index = self.ip_combo.count() - 1
+                            self.ip_combo.setItemData(
+                                index, addr.address, Qt.ItemDataRole.ToolTipRole)
+            selected_index = (
+                self.ip_combo.findData(selected_ip) if selected_ip else -1)
+            if selected_index > 0:
+                self.ip_combo.setCurrentIndex(selected_index)
+        except Exception as e:
+            print(f"[配置] 刷新监控IP列表失败: {e}")
+        finally:
+            self.ip_combo.blockSignals(previous)
+
+    def _init_monitor_ip_selection(self):
+        self._populate_monitor_ip_combo()
+        saved_ip = str(
+            self.settings_data.get("LastSelectedIP")
+            or self.settings_data.get("last_selected_ip")
+            or ""
+        )
+        index = self.ip_combo.findData(saved_ip) if saved_ip else -1
+        self.ip_combo.blockSignals(True)
+        self.ip_combo.setCurrentIndex(index if index > 0 else 0)
+        self.ip_combo.blockSignals(False)
+        if index > 0:
+            self._apply_monitor_ip(saved_ip, save=False)
+        else:
+            self._apply_monitor_ip("", save=False)
+
+    def _on_monitor_ip_changed(self, _index):
+        ip = self.ip_combo.currentData() or ""
+        if ip != getattr(self, "_current_monitor_ip", ""):
+            self._apply_monitor_ip(ip)
+
+    def _save_monitor_ip(self, ip):
+        self.settings_data["LastSelectedIP"] = ip
+        self.settings_data["RememberIP"] = bool(ip)
+        self.save_settings()
+
+    def _start_monitoring_threads(self):
+        self._monitor_threads = []
+        self._monitor_events = []
+        for target in (sniffer, sampler, port_scanner):
+            event = threading.Event()
+            thread = threading.Thread(target=target, args=(event,), daemon=True)
+            thread.start()
+            self._monitor_events.append(event)
+            self._monitor_threads.append(thread)
+
+    def _stop_monitoring(self):
+        for event in getattr(self, "_monitor_events", []):
+            event.set()
+        for thread in getattr(self, "_monitor_threads", []):
+            try:
+                thread.join(timeout=1.0)
+            except Exception:
+                pass
+        self._monitor_events = []
+        self._monitor_threads = []
+
+    def _update_monitor_status_label(self):
+        if not hasattr(self, "status_label"):
+            return
+        self.status_label.setText(
+            f"监控IP: {LOCAL_IP or '未选择'} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | "
+            f"临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}"
+        )
+
+    def _apply_monitor_ip(self, ip, save=True):
+        global LOCAL_IP, running
+        ip = ip or ""
+        self._stop_monitoring()
+        LOCAL_IP = ip
+        self._current_monitor_ip = ip
+        self.blocker.set_local_ip(ip)
+        with data_lock:
+            raw_bytes_map.clear()
+            peers_map.clear()
+        if not ip:
+            running = False
+            self._monitor_starting = False
+            if hasattr(self, "console"):
+                self.console.setText("请先选择IP后才能开始监控")
+            if save:
+                self._save_monitor_ip("")
+            self._update_monitor_status_label()
+            return
+        running = True
+        self._monitor_starting = True
+        if hasattr(self, "console"):
+            self.console.setText("正在启动监控，请坐和放宽")
+        if self.driver_available and self.permanent_blacklist:
+            for bl_ip in self.permanent_blacklist:
+                self.blocker.block_ip(bl_ip, permanent=True)
+        self._start_monitoring_threads()
+        if save:
+            self._save_monitor_ip(ip)
+        self._update_monitor_status_label()
+        self.refresh_display()
 
     def play_sound(self, sound_path):
         resolved_path = get_resource_path(sound_path)
@@ -2255,6 +2831,13 @@ class MainWindow(QMainWindow):
         if getattr(self, "_closing", False):
             event.accept()
             return
+        script_host = getattr(self, "script_host_tab", None)
+        if script_host is not None and getattr(script_host, "_busy", False):
+            QMessageBox.information(
+                self, "操作进行中",
+                "脚本主机操作尚未完成，请等待完成后再关闭窗口。")
+            event.ignore()
+            return
         if not self.isVisible():
             event.accept()
             self._finalize_close()
@@ -2268,11 +2851,16 @@ class MainWindow(QMainWindow):
             return
         self._finalized = True
         print("[系统] 执行清理资源并彻底退出")
+        if hasattr(self, "script_host_tab"):
+            self.script_host_tab._alive = False
+            self.script_host_tab._poll_timer.stop()
         self.cleanup_resources()
         self._terminate_residual_children()
         try:
             import multiprocessing.util as mp_util
-            mp_util._exit_function()
+            exit_function = getattr(mp_util, "_exit_function", None)
+            if callable(exit_function):
+                exit_function()
         except Exception:
             pass
         if hasattr(self, 'tray_icon'):
@@ -2300,9 +2888,9 @@ class MainWindow(QMainWindow):
         elif action == 'lock':
             print(f"[快捷键] 触发: 切换战局锁 (模式: {self.hotkey_lock_mode})")
             if tab.v2_is_starting:
-                print("[快捷键] 白名单正在启动，忽略按键")
+                print("[快捷键] 战局锁正在启动，忽略按键")
                 return
-            is_running = (tab.current_mode == 'v1' or tab.current_mode == 'v2')
+            is_running = tab.current_mode in ('v1', 'v2', 'v3')
             if is_running:
                 tab.stop_locked_session(bypass_msg=True)
                 if self.enable_hotkey_sound:
@@ -2310,6 +2898,8 @@ class MainWindow(QMainWindow):
             else:
                 if self.hotkey_lock_mode == 'v1':
                     tab.start_locked_session(bypass_msg=True)
+                elif self.hotkey_lock_mode == 'v3':
+                    tab.start_locked_session_v3(bypass_msg=True)
                 else:
                     tab.start_locked_session_v2(bypass_msg=True)
                 if self.enable_hotkey_sound:
@@ -2358,16 +2948,19 @@ class MainWindow(QMainWindow):
         self.session_tab.locked_start_btn.setEnabled(False)
         self.session_tab.locked_stop_btn.setEnabled(False)
         self.session_tab.locked_start_btn_v2.setEnabled(False)
+        self.session_tab.locked_start_btn_v3.setEnabled(False)
         self.session_tab.solo_start_btn.setToolTip("❌ WinDivert 驱动不可用，此功能已禁用")
         self.session_tab.solo_stop_btn.setToolTip("❌ WinDivert 驱动不可用，此功能已禁用")
         self.session_tab.locked_start_btn.setToolTip("❌ WinDivert 驱动不可用，此功能已禁用")
         self.session_tab.locked_stop_btn.setToolTip("❌ WinDivert 驱动不可用，此功能已禁用")
         self.session_tab.locked_start_btn_v2.setToolTip("❌ WinDivert 驱动不可用，此功能已禁用")
+        self.session_tab.locked_start_btn_v3.setToolTip("❌ WinDivert 驱动不可用，此功能已禁用")
         self.session_tab.solo_start_btn.setStyleSheet("QPushButton { color: gray; }")
         self.session_tab.solo_stop_btn.setStyleSheet("QPushButton { color: gray; }")
         self.session_tab.locked_start_btn.setStyleSheet("QPushButton { color: gray; }")
         self.session_tab.locked_stop_btn.setStyleSheet("QPushButton { color: gray; }")
         self.session_tab.locked_start_btn_v2.setStyleSheet("QPushButton { color: gray; }")
+        self.session_tab.locked_start_btn_v3.setStyleSheet("QPushButton { color: gray; }")
         self.session_tab.solo_status_label.setText("❌ 不可用")
         self.session_tab.solo_status_label.setStyleSheet("color: gray;")
         self.session_tab.locked_status_label.setText("❌ 不可用")
@@ -2436,6 +3029,22 @@ class MainWindow(QMainWindow):
         self.cleanup_resources()
         self.restart_program()
 
+    def _silent_repair_windivert(self):
+        try:
+            subprocess.run(
+                ["sc", "delete", "WinDivert"],
+                capture_output=True,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            )
+        except Exception as e:
+            print(f"[驱动] 静默修复删除驱动失败: {e}")
+        try:
+            self.cleanup_resources()
+        except Exception:
+            pass
+        self.restart_program()
+
     def on_temp_block_ip(self):
         if not self.driver_available:
             QMessageBox.warning(self, "功能不可用",
@@ -2452,141 +3061,6 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "成功", f"已临时阻断IP {ip}，30秒后将自动解除")
         except socket.error:
             QMessageBox.warning(self, "错误", "无效的IP地址格式")
-
-    def get_user_input_ip(self):
-        config_file = os.path.join(get_base_path(), "config.json")
-        base_dir = get_base_path()
-        try:
-            test_file = os.path.join(base_dir, ".write_test")
-            with open(test_file, 'w') as f:
-                f.write("test")
-            os.remove(test_file)
-            can_write = True
-        except:
-            can_write = False
-            print(f"[警告] 程序目录不可写: {base_dir}")
-            import tempfile
-            config_file = os.path.join(tempfile.gettempdir(), "gtanetmonitor_config.json")
-            print(f"[配置] 改用临时目录: {config_file}")
-
-        current_data = {}
-        if os.path.exists(config_file):
-            try:
-                with open(config_file, 'r', encoding='utf-8') as f:
-                    current_data = json.load(f)
-            except:
-                pass
-
-        remember = current_data.get("RememberIP", False)
-        last_ip = current_data.get("LastSelectedIP", "")
-
-        bindable_ips = []
-        nic_info = {}
-        for name, addrs in psutil.net_if_addrs().items():
-            for addr in addrs:
-                if addr.family == socket.AF_INET and not addr.address.startswith("127."):
-                    ip = addr.address
-                    is_bindable = self.test_ip_bindable(ip)
-                    nic_info[ip] = {
-                        'name': name,
-                        'bindable': is_bindable
-                    }
-                    if is_bindable:
-                        bindable_ips.append(ip)
-                    status = "可绑定" if is_bindable else "不可绑定"
-                    print(f"[网络] 网卡 {name}: {ip} {status}")
-        if not bindable_ips:
-            QMessageBox.critical(self, "错误",
-                                 "未找到可绑定的IP地址！\n\n"
-                                 "请确保至少有一个网卡处于活动状态。\n"
-                                 "程序将退出。")
-            sys.exit(1)
-        if remember and last_ip and last_ip in bindable_ips:
-            print(f"[配置] 使用上次选择的 IP: {last_ip}")
-            return last_ip
-        if len(bindable_ips) == 1:
-            selected_ip = bindable_ips[0]
-            print(f"[配置] 自动选择唯一可绑定IP: {selected_ip}")
-            current_data["LastSelectedIP"] = selected_ip
-            current_data["RememberIP"] = remember
-            try:
-                with open(config_file, 'w', encoding='utf-8') as f:
-                    json.dump(current_data, f, indent=4, ensure_ascii=False)
-            except:
-                pass
-            return selected_ip
-
-        dialog = QDialog(self)
-        dialog.setWindowTitle("选择监控IP")
-        dialog.setModal(True)
-        dialog.setWindowFlags(dialog.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
-        dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        dialog.setMinimumWidth(480)
-        font = dialog.font()
-        font.setPointSize(10)
-        dialog.setFont(font)
-        layout = QVBoxLayout(dialog)
-        layout.setSpacing(10)
-
-        tip_label = QLabel(
-            "请选择你要监控的IP地址\n\n"
-            "路由模式加速 → 请选择加速器的虚拟网卡IP\n"
-            "裸连或进程模式加速 → 请选择实际联网的网卡IP\n\n"
-            "提示：192.168.x.x 通常是家庭网络，172.x.x.x 通常是虚拟网卡"
-        )
-        tip_label.setWordWrap(True)
-        tip_label.setFont(font)
-        tip_label.setStyleSheet("padding: 5px;")
-        layout.addWidget(tip_label)
-
-        label = QLabel("可用IP地址：")
-        label.setFont(font)
-        layout.addWidget(label)
-        combo = QComboBox()
-        combo.setFont(font)
-        combo.setMinimumHeight(30)
-        for ip in sorted(bindable_ips):
-            info = nic_info.get(ip, {})
-            name = info.get('name', '未知网卡')
-            combo.addItem(f"{name}: {ip}", ip)
-        if combo.count() == 0:
-            combo.addItem("无可用IP", "")
-        if last_ip and last_ip in bindable_ips:
-            idx = combo.findData(last_ip)
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
-        layout.addWidget(combo)
-        remember_checkbox = QCheckBox("记住我的选择")
-        remember_checkbox.setFont(font)
-        remember_checkbox.setChecked(remember)
-        layout.addWidget(remember_checkbox)
-
-        ok_btn = QPushButton("确定")
-        cancel_btn = QPushButton("取消")
-        btn_box = QDialogButtonBox()
-        btn_box.addButton(ok_btn, QDialogButtonBox.ButtonRole.AcceptRole)
-        btn_box.addButton(cancel_btn, QDialogButtonBox.ButtonRole.RejectRole)
-        btn_box.setFont(font)
-        btn_box.accepted.connect(dialog.accept)
-        btn_box.rejected.connect(dialog.reject)
-        layout.addWidget(btn_box)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            selected_ip = combo.currentData()
-            if not selected_ip:
-                QMessageBox.critical(self, "错误", "未选择有效IP，程序退出")
-                sys.exit(1)
-            current_data["LastSelectedIP"] = selected_ip
-            current_data["RememberIP"] = remember_checkbox.isChecked()
-            try:
-                with open(config_file, 'w', encoding='utf-8') as f:
-                    json.dump(current_data, f, indent=4, ensure_ascii=False)
-            except:
-                pass
-            print(f"[配置] 保存 IP: {selected_ip}")
-            return selected_ip
-        else:
-            QMessageBox.critical(self, "错误", "未选择有效IP，程序退出")
-            sys.exit(1)
 
     def test_ip_bindable(self, ip):
         try:
@@ -2626,6 +3100,7 @@ class MainWindow(QMainWindow):
         self.monitor_tab = QWidget()
         self.acc_tab = QWidget()
         self.session_tab = SessionControlTab(self)
+        self.script_host_tab = ScriptHostLockPage(self)
 
         layout = QVBoxLayout(self.monitor_tab)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -2652,8 +3127,9 @@ class MainWindow(QMainWindow):
         self.setup_accelerator_tab()
         self.page_stack = QStackedWidget()
         self.page_stack.addWidget(self.monitor_tab)
-        self.page_stack.addWidget(self.acc_tab)
         self.page_stack.addWidget(self.session_tab)
+        self.page_stack.addWidget(self.script_host_tab)
+        self.page_stack.addWidget(self.acc_tab)
 
         central = QWidget()
         central.setObjectName("MainClientArea")
@@ -2702,28 +3178,32 @@ class MainWindow(QMainWindow):
 
         self.navigation_panel = QFrame()
         self.navigation_panel.setObjectName("NavigationPanel")
-        self.navigation_collapsed = False
+        self.navigation_collapsed = not getattr(self, "_first_run", False)
         if self._uwp_mode:
-            self.navigation_panel.setFixedWidth(68)
+            self._uwp_expanded = bool(getattr(self, "_first_run", False))
+            self.navigation_panel.setFixedWidth(224 if self._uwp_expanded else 68)
         else:
-            self.navigation_panel.setFixedWidth(240 if get_windows_build() >= 22000 else 220)
+            expanded_width = 240 if get_windows_build() >= 22000 else 220
+            collapsed_width = 64 if get_windows_build() >= 22000 else 56
+            self.navigation_panel.setFixedWidth(
+                collapsed_width if self.navigation_collapsed else expanded_width)
         nav_layout = QVBoxLayout(self.navigation_panel)
         nav_layout.setContentsMargins(8, 10, 8, 10)
         nav_layout.setSpacing(5)
 
         self.navigation_buttons = []
-        nav_labels = ["战局 IP 检测", "路由模式加速器检测", "网络战局锁"]
+        nav_labels = ["战局 IP 检测", "网络战局锁", "脚本主机锁定", "路由模式加速器检测"]
         if self._uwp_mode:
             nav_layout.setSpacing(10)
             self.navigation_toggle = QPushButton()
             self.navigation_toggle.setObjectName("NavigationToggle")
             self.navigation_toggle.setFixedSize(52, 38)
             self.navigation_toggle.setIconSize(QSize(18, 18))
-            self.navigation_toggle.setToolTip("展开导航栏")
+            self.navigation_toggle.setToolTip("收起导航栏" if self._uwp_expanded else "展开导航栏")
             self.navigation_toggle.clicked.connect(self.toggle_uwp_navigation)
             nav_layout.addWidget(self.navigation_toggle, 0, Qt.AlignmentFlag.AlignLeft)
             nav_layout.addSpacing(6)
-            glyphs = ["\uE701", "\uE8D7", "\uE83D"]
+            glyphs = ["\uE701", "\uE83D", "\uE72E", "\uE8D7"]
             for index, label in enumerate(nav_labels):
                 button = UwpNavButton(glyphs[index], label)
                 button.clicked.connect(lambda checked=False, i=index: self.switch_navigation_page(i))
@@ -2739,7 +3219,7 @@ class MainWindow(QMainWindow):
             self.navigation_toggle.setObjectName("NavigationToggle")
             self.navigation_toggle.setFixedSize(38, 38)
             self.navigation_toggle.setIconSize(QSize(16, 16))
-            self.navigation_toggle.setToolTip("收起导航栏")
+            self.navigation_toggle.setToolTip("展开导航栏" if self.navigation_collapsed else "收起导航栏")
             self.navigation_toggle.clicked.connect(self.toggle_navigation)
             nav_header.addWidget(self.navigation_toggle)
             nav_header.addStretch(1)
@@ -2764,6 +3244,11 @@ class MainWindow(QMainWindow):
             self.nav_settings_button.clicked.connect(self.open_settings_dialog)
             nav_layout.addWidget(self.nav_settings_button)
         self._update_nav_icons()
+        if self._uwp_mode:
+            if self._uwp_expanded:
+                self._apply_uwp_nav_items(True)
+        else:
+            self._apply_nav_labels(self.navigation_collapsed)
 
         content_column = QVBoxLayout()
         content_column.setContentsMargins(0, 0, 0, 0)
@@ -2778,10 +3263,16 @@ class MainWindow(QMainWindow):
         root.addWidget(self.right_panel, 0)
 
         self.status_label = QLabel(
-            f"监控IP: {LOCAL_IP} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | 临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}")
+            f"监控IP: {LOCAL_IP or '未选择'} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | 临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}")
         self.status_label.setObjectName("StatusInfo")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.statusBar().addWidget(self.status_label, 1)
+        self.ip_combo = NicSelectorComboBox(self._populate_monitor_ip_combo)
+        self.ip_combo.setMinimumWidth(180)
+        self.ip_combo.setToolTip("选择监控IP")
+        self.ip_combo.addItem("选择监控IP", "")
+        self.ip_combo.currentIndexChanged.connect(self._on_monitor_ip_changed)
+        self.statusBar().addPermanentWidget(self.ip_combo)
         self.switch_navigation_page(0)
 
     def _update_nav_icons(self):
@@ -2791,7 +3282,7 @@ class MainWindow(QMainWindow):
                 button.update()
             self.navigation_toggle.setIcon(nav_glyph_icon("\uE700", text_color, 18))
             return
-        glyphs = ["\uE701", "\uE8D7", "\uE83D", "\uE713"]
+        glyphs = ["\uE701", "\uE83D", "\uE72E", "\uE8D7", "\uE713"]
         buttons = list(self.navigation_buttons) + [self.nav_settings_button]
         for button, glyph in zip(buttons, glyphs):
             button.setIcon(nav_glyph_icon(glyph, text_color, 20))
@@ -2987,7 +3478,8 @@ class MainWindow(QMainWindow):
                     x = ctypes.c_short(msg.lParam & 0xFFFF).value
                     y = ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
                     rect = wintypes.RECT()
-                    ctypes.windll.user32.GetWindowRect(int(self.winId()), ctypes.byref(rect))
+                    user32: Any = ctypes.windll.user32
+                    user32.GetWindowRect(int(self.winId()), ctypes.byref(rect))
                     border = 8
                     left = x < rect.left + border
                     right = x >= rect.right - border
@@ -3064,7 +3556,7 @@ class MainWindow(QMainWindow):
             return
         try:
             import ctypes
-            user32 = ctypes.windll.user32
+            user32: Any = ctypes.windll.user32
             hwnd = int(self.winId())
             gwl_style = -16
             swp_nosize, swp_nomove, swp_nozorder, swp_noactivate, swp_framechanged = (
@@ -3100,8 +3592,8 @@ class MainWindow(QMainWindow):
         width = event.size().width()
         if hasattr(self, "navigation_panel") and not self._uwp_mode:
             should_collapse = width < 1120
-            if should_collapse != getattr(self, "navigation_collapsed", False):
-                self.set_navigation_collapsed(should_collapse, animate=True)
+            if should_collapse and not getattr(self, "navigation_collapsed", False):
+                self.set_navigation_collapsed(True, animate=True)
         if hasattr(self, "max_button"):
             maximized = self.isMaximized()
             self.max_button.setText("\uE923" if maximized else "\uE922")
@@ -3113,7 +3605,7 @@ class MainWindow(QMainWindow):
             self._normal_geometry = self.geometry()
 
     def _apply_nav_labels(self, collapsed):
-        labels = ["战局 IP 检测", "路由模式加速器检测", "网络战局锁"]
+        labels = ["战局 IP 检测", "网络战局锁", "脚本主机锁定", "路由模式加速器检测"]
         for button, label in zip(self.navigation_buttons, labels):
             button.setText("" if collapsed else label)
             button.setToolTip(label)
@@ -3166,18 +3658,18 @@ class MainWindow(QMainWindow):
         self.set_navigation_collapsed(not self.navigation_collapsed)
 
     def switch_navigation_page(self, index):
-        if not 0 <= index < 3:
+        if not 0 <= index < 4:
             return
         self.page_stack.setCurrentIndex(index)
         for i, button in enumerate(self.navigation_buttons):
             button.setChecked(i == index)
-        if index == 1:
-            self.on_tab_changed(1)
+        if index == 3:
+            self.on_tab_changed(3)
         if self._uwp_mode:
             self._update_nav_icons()
 
     def on_tab_changed(self, index):
-        if index == 1:
+        if index == 3:
             self.refresh_nic_table()
             print("[UI] 切换至加速器检测页，已自动刷新网卡信息")
 
@@ -3300,32 +3792,6 @@ class MainWindow(QMainWindow):
             remove_btn.clicked.connect(lambda checked, ip=ip: self.on_remove_from_blacklist_ip(ip))
             self.blacklist_table.setCellWidget(row, 1, remove_btn)
 
-    def on_forget_ip(self):
-        if self.show_question_dialog("确认忘记IP", "确定要忘记已记住的IP地址吗？\n\n下次启动程序时将会重新选择IP。"):
-            config_file = os.path.join(get_base_path(), "config.json")
-            base_dir = get_base_path()
-            try:
-                test_file = os.path.join(base_dir, ".write_test")
-                with open(test_file, 'w') as f:
-                    f.write("test")
-                os.remove(test_file)
-            except:
-                import tempfile
-                config_file = os.path.join(tempfile.gettempdir(), "gtanetmonitor_config.json")
-
-            if os.path.exists(config_file):
-                try:
-                    with open(config_file, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    data.pop("RememberIP", None)
-                    data.pop("LastSelectedIP", None)
-                    with open(config_file, 'w', encoding='utf-8') as f:
-                        json.dump(data, f, indent=4, ensure_ascii=False)
-                except Exception as e:
-                    print(f"[配置] 忘记IP失败: {e}")
-
-            QMessageBox.information(self, "成功", "已忘记记住的IP地址，下次启动将重新选择")
-
     def on_blacklist_toggled(self, checked):
         if not self.driver_available:
             QMessageBox.warning(self, "功能不可用",
@@ -3359,7 +3825,7 @@ class MainWindow(QMainWindow):
             if self.blacklist_enabled.isChecked():
                 self.blocker.block_ip(ip, permanent=True)
             self.status_label.setText(
-                f"监控IP: {LOCAL_IP} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | 临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}")
+                f"监控IP: {LOCAL_IP or '未选择'} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | 临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}")
             QMessageBox.information(self, "成功", f"已将 {ip} 添加到黑名单")
         except:
             QMessageBox.warning(self, "错误", "无效的IP地址格式")
@@ -3382,7 +3848,7 @@ class MainWindow(QMainWindow):
             if self.blacklist_enabled.isChecked():
                 self.blocker.unblock_ip(ip)
             self.status_label.setText(
-                f"监控IP: {LOCAL_IP} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | 临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}")
+                f"监控IP: {LOCAL_IP or '未选择'} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | 临时阻断: 0 | 永久黑名单: {len(self.permanent_blacklist)}")
             QMessageBox.information(self, "成功", f"已将 {ip} 从黑名单移除")
 
     def update_block_table(self):
@@ -3418,7 +3884,7 @@ class MainWindow(QMainWindow):
                 unblock_btn.clicked.connect(lambda checked, ip=ip: self.on_unblock_temp(ip))
             self.block_table.setCellWidget(row, 2, unblock_btn)
         self.status_label.setText(
-            f"监控IP: {LOCAL_IP} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | "
+            f"监控IP: {LOCAL_IP or '未选择'} | 端口: {sorted(UDP_PORTS_TO_MONITOR)} | "
             f"临时阻断: {temp_count} | 永久黑名单: {len(self.permanent_blacklist)}"
         )
 
@@ -3511,6 +3977,12 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "完成", f"已重新查询 {count} 个IP的地理位置")
 
     def refresh_display(self):
+        if not hasattr(self, "console"):
+            return
+        if not LOCAL_IP:
+            self._monitor_starting = False
+            self.console.setText("请先选择监控的网卡后才能开始监控，设置选项在右下角。")
+            return
         rows = []
         with data_lock:
             for peer in list(peers_map.values()):
@@ -3522,6 +3994,11 @@ class MainWindow(QMainWindow):
                     continue
                 rows.append({'peer': peer, 'stats': stats})
         rows.sort(key=lambda x: x['stats']['avg_speed'], reverse=True)
+        if self._monitor_starting and not rows:
+            self.console.setText("正在启动监控，请坐和放宽。")
+            return
+        if rows:
+            self._monitor_starting = False
         lines = []
         header = (f"{pad_text('IP地址', 15)} | {pad_text('地区', 68)} | "
                   f"{pad_text('均速', 4)} | {pad_text('峰值', 4)} | {pad_text('ASN/运营商', 22)}")
@@ -3561,6 +4038,7 @@ class MainWindow(QMainWindow):
     def cleanup_resources(self):
         global running
         running = False
+        self._stop_monitoring()
         if hasattr(self, 'hotkey_thread'):
             self.hotkey_thread.running = False
         self.proc_monitor.stop()
@@ -3573,7 +4051,7 @@ class MainWindow(QMainWindow):
             self.session_tab.lock_count_timer.stop()
         self.session_tab.session_manager.stop_all()
         self.session_tab.stop_collecting()
-        if getattr(self.session_tab, 'current_mode', None) == 'v2':
+        if getattr(self.session_tab, 'current_mode', None) in ('v2', 'v3'):
             self.session_tab.stop_locked_session(bypass_msg=True)
         elif getattr(self.session_tab, 'current_mode', None) == 'solo':
             self.session_tab.stop_solo_session(bypass_msg=True)
@@ -4048,6 +4526,7 @@ def build_fluent_stylesheet(theme, accent=None):
         padding: 8px 7px; font-weight: 600;
     }}
     QCheckBox {{ color: {text}; spacing: 8px; }}
+    QRadioButton {{ color: {text}; spacing: 8px; }}
     QTableCornerButton::section {{
         background-color: {surface_alt}; border: 1px solid {border};
     }}
@@ -4120,7 +4599,1633 @@ def clean_temp_dir():
                 print(f"[清理] 删除残留缓存失败（可能正在被占用）: {e}")
 
 
+# ====================== 脚本主机锁定后端 ======================
+
+SESSION_HOST_PRINCIPLE_TEXT = (
+    "游戏中的脚本主机会有排位列表，当玩家的设备与网络符合条件时，排位列表越低，越容易成为本战局的脚本主机。<br>"
+    "其中生成排位列表的哈希值，高位的值由当前设备的硬件信息组成，低位的值也会被电脑内部计时器读数影响。<br>"
+    "本工具通过调整Windows系统提供的设备来源，从而操控生成排位列表的哈希值，以提高自己被分配到脚本主机的概率。<br>"
+    "本工具无法保证你能完全成为脚本主机，仅提高你被分为脚本主机的概率。<br>"
+    "本工具可能会影响其他使用该随机数的软件运行，从而造成损害。使用本工具即默认你已知晓风险，造成的任何后果自负。<br>"
+    '原作者：<a href="https://space.bilibili.com/269575981" style="color:#2F81F7;">治晗于H57</a>'
+)
+
+
+def _get_system_directory() -> str:
+    """使用 GetSystemDirectoryW，避免 SYSTEM32 路径受环境变量影响。"""
+    kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+    fn = kernel32.GetSystemDirectoryW
+    fn.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    fn.restype = wintypes.UINT
+    buf = ctypes.create_unicode_buffer(32768)
+    length = fn(buf, len(buf))
+    if length == 0 or length >= len(buf):
+        raise OSError("无法获取 System32 路径。")
+    return buf.value
+
+
+def _get_programdata_directory() -> str:
+    """使用 Known Folder (CSIDL_COMMON_APPDATA)，而不是 ProgramData 环境变量。"""
+    shell32 = ctypes.WinDLL("shell32.dll", use_last_error=True)
+    fn = shell32.SHGetFolderPathW
+    fn.argtypes = [
+        wintypes.HWND,
+        ctypes.c_int,
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+    ]
+    fn.restype = ctypes.c_long
+    buf = ctypes.create_unicode_buffer(32768)
+    hresult = int(fn(None, 0x0023, None, 0, buf))  # CSIDL_COMMON_APPDATA
+    if hresult < 0 or not buf.value:
+        raise OSError("无法获取 CommonApplicationData 路径。")
+    return buf.value
+
+SERVICE_NAME = "RpcEptMapper"
+SERVICE_SID = "S-1-5-80-521322694-906040134-3864710659-1525148216-3451224162"
+SID_LOCAL_SYSTEM = "S-1-5-18"
+SID_ADMINISTRATORS = "S-1-5-32-544"
+SID_AUTHENTICATED_USERS = "S-1-5-11"
+PROGRAMDATA = _get_programdata_directory()
+ROOT = os.path.join(PROGRAMDATA, "GTAOSessionHostLocker")
+DATA_DIR_NAME = "GTAOSessionHostLocker"
+MUTEX_NAME = r"Global\GTAOSessionHostLockerTool-SourceOperation"
+SOURCE_ENTROPY = b"GTAOSessionHostLocker-v0.1-private-source"
+_LEGACY_SOURCE_ENTROPY = b"CasinoHost" + b"Source-v0.1-private-source"
+TASK_RESULT_TIMEOUT_SECONDS = 120.0
+GTA_PROCESS_STEMS = {"gta5", "gta5_enhanced"}
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+SCRIPT_PATH = os.path.abspath(__file__)
+PROGRAM_FILE = os.path.abspath(sys.executable if IS_FROZEN else SCRIPT_PATH)
+
+SYSTEM32 = _get_system_directory()
+
+SC_MANAGER_CONNECT = 1
+SERVICE_QUERY_STATUS = 4
+SERVICE_RUNNING = 4
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x8
+TOKEN_DUPLICATE = 0x2
+TOKEN_IMPERSONATE = 0x4
+SECURITY_IMPERSONATION = 2
+TOKEN_IMPERSONATION = 2
+SE_FILE_OBJECT = 1
+OWNER_SECURITY_INFORMATION = 0x1
+DACL_SECURITY_INFORMATION = 0x4
+PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+WAIT_OBJECT_0 = 0
+WAIT_ABANDONED = 0x80
+WAIT_TIMEOUT = 0x102
+WAIT_FAILED = 0xFFFFFFFF
+CRYPTPROTECT_LOCAL_MACHINE = 4
+CREATE_NO_WINDOW = 0x08000000
+
+
+class InvalidOperationError(Exception):
+    """对应 .NET InvalidOperationException。"""
+
+class ArgumentError(Exception):
+    """对应 .NET ArgumentException。"""
+
+def _copy_bytes(value: Optional[bytes]) -> Optional[bytes]:
+    return None if value is None else bytes(value)
+
+def _bytes_to_json(value: Optional[bytes]) -> Optional[list[int]]:
+    return None if value is None else list(value)
+
+def _json_to_bytes(value: Any) -> Optional[bytes]:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if not isinstance(value, (list, tuple)) or len(value) != 6:
+        raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+    if any(type(part) is not int or not 0 <= part <= 255 for part in value):
+        raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+    return bytes(value)
+
+def _new_guid() -> str:
+    return str(uuid.uuid4())
+
+def _json_text(value: Any) -> str:
+    if hasattr(value, "ToJsonDict"):
+        value = value.ToJsonDict()
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+@dataclass
+class Request:
+    Action: Optional[str] = None
+    Mode: Optional[str] = None
+
+    @classmethod
+    def FromJsonDict(cls, obj: dict[str, Any]) -> "Request":
+        return cls(obj.get("Action"), obj.get("Mode"))
+
+    def ToJsonDict(self) -> dict[str, Any]:
+        return {"Action": self.Action, "Mode": self.Mode}
+
+
+@dataclass
+class SavedState:
+    Version: int = 1
+    Active: bool = False
+    Mode: Optional[str] = None
+    Original: Optional[bytes] = None
+    Before: Optional[bytes] = None
+    Desired: Optional[bytes] = None
+
+    def Matches(self, current: Optional[bytes]) -> bool:
+        if SourceHash.Equal(current, self.Before):
+            return True
+        return SourceHash.Equal(current, self.Desired)
+
+    def Validate(self) -> None:
+        if (
+            type(self.Version) is not int
+            or self.Version != 1
+            or type(self.Active) is not bool
+            or not (self.Mode is None or self.Mode in ("prefer", "avoid"))
+            or not isinstance(self.Original, bytes)
+            or not isinstance(self.Before, bytes)
+            or not isinstance(self.Desired, bytes)
+            or len(self.Original) != 6
+            or len(self.Before) != 6
+            or len(self.Desired) != 6
+        ):
+            raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+
+    def Copy(self) -> "SavedState":
+        return SavedState(
+            Version=self.Version,
+            Active=self.Active,
+            Mode=self.Mode,
+            Original=_copy_bytes(self.Original),
+            Before=_copy_bytes(self.Before),
+            Desired=_copy_bytes(self.Desired),
+        )
+
+    @classmethod
+    def FromJsonDict(cls, obj: dict[str, Any]) -> "SavedState":
+        if not isinstance(obj, dict):
+            raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+        version = obj.get("Version")
+        if type(version) is not int:
+            raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+        active = obj.get("Active")
+        if type(active) is not bool:
+            raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+        mode = obj.get("Mode")
+        if mode is not None and mode not in ("prefer", "avoid"):
+            raise InvalidOperationError("来源备份格式不正确，未覆盖。")
+        return cls(
+            Version=version,
+            Active=active,
+            Mode=mode,
+            Original=_json_to_bytes(obj.get("Original")),
+            Before=_json_to_bytes(obj.get("Before")),
+            Desired=_json_to_bytes(obj.get("Desired")),
+        )
+
+    def ToJsonDict(self) -> dict[str, Any]:
+        return {
+            "Version": self.Version,
+            "Active": self.Active,
+            "Mode": self.Mode,
+            "Original": _bytes_to_json(self.Original),
+            "Before": _bytes_to_json(self.Before),
+            "Desired": _bytes_to_json(self.Desired),
+        }
+
+@dataclass
+class Outcome:
+    Status: Optional[str] = None
+    Message: Optional[str] = None
+    CurrentHash: Optional[str] = None
+    OriginalHash: Optional[str] = None
+    Mode: Optional[str] = None
+    NativeStatus: Optional[str] = None
+    TaskRemoved: Optional[bool] = None
+    TaskName: Optional[str] = None
+    Success: bool = False
+
+    @staticmethod
+    def Create(
+        status: str,
+        message: str,
+        ok: bool,
+        current: Optional["Sample"],
+        state: Optional[SavedState],
+    ) -> "Outcome":
+        return Outcome(
+            Status=status,
+            Message=message,
+            CurrentHash=(
+                SourceHash.Text(current.Node)
+                if current is not None and current.Status == 0 and current.Node is not None
+                else None
+            ),
+            OriginalHash=SourceHash.Text(state.Original) if state is not None and state.Original is not None else None,
+            Mode=state.Mode if state is not None else None,
+            Success=ok,
+        )
+
+    @classmethod
+    def FromJsonDict(cls, obj: dict[str, Any]) -> "Outcome":
+        return cls(
+            Status=obj.get("Status"),
+            Message=obj.get("Message"),
+            CurrentHash=obj.get("CurrentHash"),
+            OriginalHash=obj.get("OriginalHash"),
+            Mode=obj.get("Mode"),
+            NativeStatus=obj.get("NativeStatus"),
+            TaskRemoved=obj.get("TaskRemoved"),
+            TaskName=obj.get("TaskName"),
+            Success=bool(obj.get("Success", False)),
+        )
+
+    def ToJsonDict(self) -> dict[str, Any]:
+        return {
+            "Status": self.Status,
+            "Message": self.Message,
+            "CurrentHash": self.CurrentHash,
+            "OriginalHash": self.OriginalHash,
+            "Mode": self.Mode,
+            "NativeStatus": self.NativeStatus,
+            "TaskRemoved": self.TaskRemoved,
+            "TaskName": self.TaskName,
+            "Success": self.Success,
+        }
+
+@dataclass
+class Sample:
+    Status: int = 0
+    Node: Optional[bytes] = None
+    def RequireValid(self) -> None:
+        if self.Status != 0 or self.Node is None or len(self.Node) != 6:
+            raise InvalidOperationError(
+                f"Windows 来源不可用于本档位，RPC状态：{self.Status}。未标记应用成功。"
+            )
+    def Copy(self) -> "Sample":
+        return Sample(self.Status, _copy_bytes(self.Node))
+
+class IPlatform(Protocol):
+    @property
+    def IsSystem(self) -> bool: ...
+    @property
+    def GameRunning(self) -> bool: ...
+    def ReadFresh(self) -> Sample: ...
+    def SetSeed(self, node: bytes) -> int: ...
+    def Load(self) -> Optional[SavedState]: ...
+    def Save(self, state: SavedState) -> None: ...
+    def MakeNode(self, target: int) -> bytes: ...
+def _signed_byte(b: int) -> int:
+    b &= 0xFF
+    return b if b < 0x80 else b - 0x100
+
+
+class SourceHash:
+    MASK = 0xFFFFFFFF
+    _INV1025 = 0
+    _INV9 = 0
+    _INV32769 = 0
+
+    @staticmethod
+    def Inverse(a: int) -> int:
+        a &= SourceHash.MASK
+        x = 1
+        for _ in range(5):
+            x = (x * (2 - a * x)) & SourceHash.MASK
+        return x
+
+    @staticmethod
+    def Unxor(x: int, n: int) -> int:
+        shift = n
+        while shift < 32:
+            x ^= x >> shift
+            shift *= 2
+        return x & SourceHash.MASK
+
+    @staticmethod
+    def Step(h: int, b: int) -> int:
+        h = (h + _signed_byte(b)) & SourceHash.MASK
+        h = (h + ((h << 10) & SourceHash.MASK)) & SourceHash.MASK
+        return (h ^ (h >> 6)) & SourceHash.MASK
+
+    @staticmethod
+    def Back(h: int, b: int) -> int:
+        h = SourceHash.Unxor(h, 6)
+        h = (h * SourceHash._INV1025) & SourceHash.MASK
+        return (h - _signed_byte(b)) & SourceHash.MASK
+
+    @staticmethod
+    def Compute(data: bytes | bytearray, seed: int = 0) -> int:
+        h = seed & SourceHash.MASK
+        for b in data:
+            h = (h + _signed_byte(b)) & SourceHash.MASK
+            h = (h + ((h << 10) & SourceHash.MASK)) & SourceHash.MASK
+            h ^= h >> 6
+        h = (h + ((h << 3) & SourceHash.MASK)) & SourceHash.MASK
+        h ^= h >> 11
+        h = (h + ((h << 15) & SourceHash.MASK)) & SourceHash.MASK
+        return h & SourceHash.MASK
+
+    @staticmethod
+    def Text(value: bytes | bytearray) -> str:
+        return f"0x{SourceHash.Compute(value, 0):08X}"
+
+    @staticmethod
+    def Equal(a: Optional[bytes], b: Optional[bytes]) -> bool:
+        if a is None or b is None or len(a) != len(b):
+            return False
+        acc = 0
+        for x, y in zip(a, b):
+            acc |= x ^ y
+        return acc == 0
+
+    @staticmethod
+    def Find(target: int, fill: Optional[Callable[[int], bytes]] = None) -> bytes:
+        target &= SourceHash.MASK
+        if fill is None:
+            fill = os.urandom
+        h = (target * SourceHash._INV32769) & SourceHash.MASK
+        h = SourceHash.Unxor(h, 11)
+        h = (h * SourceHash._INV9) & SourceHash.MASK
+
+        step = SourceHash.Step
+        back = SourceHash.Back
+
+        for _ in range(16):
+            raw = bytearray(fill(2))
+            if len(raw) < 2:
+                raise InvalidOperationError("来源求解失败。")
+            a0 = raw[0] & 0x7C
+            a1 = raw[1]
+            h2 = step(step(0, a0), a1)
+            table: dict[int, int] = {}
+            for hi in range(256):
+                base_hi = step(h2, hi)
+                for lo in range(256):
+                    table[step(base_hi, lo)] = (hi << 8) | lo
+            for k in range(65536):
+                key = back(back(h, k & 0xFF), (k >> 8) & 0xFF)
+                v = table.get(key, -1)
+                if v >= 0:
+                    candidate = bytes((a0, a1, v >> 8, v & 0xFF, k >> 8, k & 0xFF))
+                    if SourceHash.Compute(candidate, 0) != target:
+                        raise InvalidOperationError("来源求解校验失败。")
+                    return candidate
+
+        raise InvalidOperationError("本次来源求解未完成，未修改系统。")
+
+
+SourceHash._INV1025 = SourceHash.Inverse(1025)
+SourceHash._INV9 = SourceHash.Inverse(9)
+SourceHash._INV32769 = SourceHash.Inverse(32769)
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", ctypes.c_uint32),
+        ("dwHighDateTime", ctypes.c_uint32),
+    ]
+
+class SERVICE_STATUS_PROCESS(ctypes.Structure):
+    _fields_ = [
+        ("dwServiceType", ctypes.c_uint32),
+        ("dwCurrentState", ctypes.c_uint32),
+        ("dwControlsAccepted", ctypes.c_uint32),
+        ("dwWin32ExitCode", ctypes.c_uint32),
+        ("dwServiceSpecificExitCode", ctypes.c_uint32),
+        ("dwCheckPoint", ctypes.c_uint32),
+        ("dwWaitHint", ctypes.c_uint32),
+        ("dwProcessId", ctypes.c_uint32),
+        ("dwServiceFlags", ctypes.c_uint32),
+    ]
+
+class SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", ctypes.c_uint32),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int),
+    ]
+
+_kernel32 = ctypes.WinDLL(os.path.join(SYSTEM32, "kernel32.dll"), use_last_error=True)
+_advapi32 = ctypes.WinDLL(os.path.join(SYSTEM32, "advapi32.dll"), use_last_error=True)
+_ntdll = None
+_rpcrt4 = None
+
+def _get_rpcrt4() -> Any:
+    global _rpcrt4
+    if _rpcrt4 is None:
+        dll = ctypes.WinDLL(os.path.join(SYSTEM32, "rpcrt4.dll"), use_last_error=True)
+        dll.UuidCreateSequential.argtypes = [ctypes.POINTER(GUID)]
+        dll.UuidCreateSequential.restype = ctypes.c_int32
+        _rpcrt4 = dll
+    return _rpcrt4
+
+def _get_ntdll() -> Any:
+    global _ntdll
+    if _ntdll is None:
+        dll = ctypes.WinDLL(os.path.join(SYSTEM32, "ntdll.dll"), use_last_error=True)
+        dll.NtSetUuidSeed.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+        dll.NtSetUuidSeed.restype = ctypes.c_int32
+        _ntdll = dll
+    return _ntdll
+
+_advapi32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+_advapi32.OpenSCManagerW.restype = wintypes.HANDLE
+_advapi32.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]
+_advapi32.OpenServiceW.restype = wintypes.HANDLE
+_advapi32.QueryServiceStatusEx.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_advapi32.QueryServiceStatusEx.restype = wintypes.BOOL
+_advapi32.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+_advapi32.CloseServiceHandle.restype = wintypes.BOOL
+_advapi32.OpenProcessToken.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.HANDLE),
+]
+_advapi32.OpenProcessToken.restype = wintypes.BOOL
+_advapi32.DuplicateTokenEx.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(wintypes.HANDLE),
+]
+_advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+_advapi32.CheckTokenMembership.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_void_p,
+    ctypes.POINTER(wintypes.BOOL),
+]
+_advapi32.CheckTokenMembership.restype = wintypes.BOOL
+_advapi32.ImpersonateLoggedOnUser.argtypes = [wintypes.HANDLE]
+_advapi32.ImpersonateLoggedOnUser.restype = wintypes.BOOL
+_advapi32.RevertToSelf.argtypes = []
+_advapi32.RevertToSelf.restype = wintypes.BOOL
+
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.GetProcessTimes.argtypes = [
+    wintypes.HANDLE,
+    ctypes.POINTER(FILETIME),
+    ctypes.POINTER(FILETIME),
+    ctypes.POINTER(FILETIME),
+    ctypes.POINTER(FILETIME),
+]
+_kernel32.GetProcessTimes.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+_kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+_kernel32.ReleaseMutex.restype = wintypes.BOOL
+_kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SECURITY_ATTRIBUTES)]
+_kernel32.CreateDirectoryW.restype = wintypes.BOOL
+_kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+_kernel32.LocalFree.restype = ctypes.c_void_p
+
+_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(wintypes.DWORD),
+]
+_advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+_advapi32.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+_advapi32.SetFileSecurityW.restype = wintypes.BOOL
+
+
+def _win32_error() -> OSError:
+    return ctypes.WinError(ctypes.get_last_error())
+
+
+def _require_handle(handle: Any) -> Any:
+    if not handle:
+        raise _win32_error()
+    return handle
+
+
+def _bool_api(result: Any) -> None:
+    if not result:
+        raise _win32_error()
+
+
+def _sid_bytes(sid: str) -> bytes:
+    parts = sid.split("-")
+    if len(parts) < 4 or parts[0].upper() != "S":
+        raise ValueError("SID 格式不正确。")
+    revision = int(parts[1])
+    authority = int(parts[2])
+    subs = [int(p) for p in parts[3:]]
+    if revision < 0 or revision > 255 or authority < 0 or authority >= 1 << 48 or len(subs) > 15:
+        raise ValueError("SID 格式不正确。")
+    return bytes((revision, len(subs))) + authority.to_bytes(6, "big") + b"".join(
+        s.to_bytes(4, "little") for s in subs
+    )
+
+
+def _check_token_membership(token: Any, sid: str) -> bool:
+    raw_sid = _sid_bytes(sid)
+    arr = (ctypes.c_ubyte * len(raw_sid)).from_buffer_copy(raw_sid)
+    member = wintypes.BOOL(0)
+    if not _advapi32.CheckTokenMembership(
+        token, ctypes.cast(arr, ctypes.c_void_p), ctypes.byref(member)
+    ):
+        raise _win32_error()
+    return bool(member.value)
+
+
+def _query_service_status(service: Any) -> SERVICE_STATUS_PROCESS:
+    status = SERVICE_STATUS_PROCESS()
+    needed = wintypes.DWORD(0)
+    _bool_api(
+        _advapi32.QueryServiceStatusEx(
+            service,
+            0,
+            ctypes.byref(status),
+            ctypes.sizeof(SERVICE_STATUS_PROCESS),
+            ctypes.byref(needed),
+        )
+    )
+    return status
+
+
+def _query_process_image(process: Any) -> str:
+    buf = ctypes.create_unicode_buffer(512)
+    length = wintypes.DWORD(len(buf))
+    _bool_api(
+        _kernel32.QueryFullProcessImageNameW(process, 0, buf, ctypes.byref(length))
+    )
+    return buf.value
+
+
+def _get_process_creation_time(process: Any) -> _datetime.datetime:
+    creation = FILETIME()
+    exit_time = FILETIME()
+    kernel_time = FILETIME()
+    user_time = FILETIME()
+    _bool_api(
+        _kernel32.GetProcessTimes(
+            process,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        )
+    )
+    ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+    base = _datetime.datetime(1601, 1, 1, tzinfo=_datetime.timezone.utc)
+    return base + _datetime.timedelta(microseconds=ticks // 10)
+
+
+def _close_handle(handle: Any) -> bool:
+    if not handle:
+        return False
+    return bool(_kernel32.CloseHandle(handle))
+
+
+def _close_service_handle(handle: Any) -> bool:
+    if not handle:
+        return False
+    return bool(_advapi32.CloseServiceHandle(handle))
+
+
+def _fail_fast() -> None:
+    """尽量等价于 Environment.FailFast：立即终止进程。"""
+    try:
+        kb = ctypes.WinDLL(os.path.join(SYSTEM32, "kernelbase.dll"), use_last_error=True)
+        fn = getattr(kb, "RaiseFailFastException", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD]
+            fn.restype = None
+            fn(None, None, 0)
+    except Exception:
+        pass
+    os._exit(1)
+
+
+def _uuid_create_sequential() -> tuple[int, bytes]:
+    guid = GUID()
+    status = int(_get_rpcrt4().UuidCreateSequential(ctypes.byref(guid)))
+    return status, ctypes.string_at(ctypes.addressof(guid), 16)
+
+
+def _nt_set_uuid_seed(node: bytes) -> int:
+    data = (ctypes.c_ubyte * 6).from_buffer_copy(node)
+    return int(_get_ntdll().NtSetUuidSeed(data))
+
+
+def _format_ntstatus(value: int) -> str:
+    return f"0x{value & 0xFFFFFFFF:08X}"
+
+
+def _process_exe_name(name: str) -> str:
+    stem, _ = os.path.splitext(name)
+    return stem.casefold()
+
+class Store:
+    Root = ROOT
+
+    @staticmethod
+    def At(child: str) -> str:
+        return os.path.join(Store.Root, child)
+
+    @staticmethod
+    def Id(value: str) -> str:
+        if not isinstance(value, str):
+            raise ArgumentError("操作标识无效。")
+        if not re.fullmatch(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+            value,
+        ):
+            raise ArgumentError("操作标识无效。")
+        parsed = uuid.UUID(value)
+        if parsed.int == 0:
+            raise ArgumentError("操作标识无效。")
+        return str(parsed)
+
+    @staticmethod
+    def Quote(path: str) -> str:
+        if '"' in path or path.endswith("\\"):
+            raise ArgumentError("路径格式不受支持。")
+        return f'"{path}"'
+
+    @staticmethod
+    def _atomic_write(path: str, data: bytes) -> None:
+        text = f"{path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(text, "xb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(text, path)
+        finally:
+            Store.DeleteOwnFile(text)
+
+    @staticmethod
+    def WriteJson(path: str, value: Any) -> None:
+        data = (_json_text(value) + "\r\n").encode("utf-8")
+        Store._atomic_write(path, data)
+
+    @staticmethod
+    def Protect(data: bytes) -> bytes:
+        return win32crypt.CryptProtectData(
+            data, None, SOURCE_ENTROPY, None, None, CRYPTPROTECT_LOCAL_MACHINE
+        )
+
+    @staticmethod
+    def Unprotect(data: bytes) -> bytes:
+        try:
+            return win32crypt.CryptUnprotectData(
+                data, SOURCE_ENTROPY, None, None, 0)[1]
+        except Exception:
+            return win32crypt.CryptUnprotectData(
+                data, _LEGACY_SOURCE_ENTROPY, None, None, 0)[1]
+
+    @staticmethod
+    def SystemUser() -> bool:
+        token = None
+        try:
+            token = win32security.OpenProcessToken(
+                win32api.GetCurrentProcess(), win32security.TOKEN_QUERY
+            )
+            user = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+            return win32security.ConvertSidToStringSid(user) == SID_LOCAL_SYSTEM
+        finally:
+            if token is not None:
+                # noinspection PyUnresolvedReferences
+                token.Close()
+
+    @staticmethod
+    def Administrator() -> bool:
+        admins = win32security.CreateWellKnownSid(
+            win32security.WinBuiltinAdministratorsSid, None
+        )
+        # noinspection PyTypeChecker
+        return bool(win32security.CheckTokenMembership(None, admins))
+
+    @staticmethod
+    def GameRunning() -> bool:
+        for proc in psutil.process_iter(["name"]):
+            try:
+                name = proc.info.get("name")
+                if name and _process_exe_name(name) in GTA_PROCESS_STEMS:
+                    return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return False
+
+    @staticmethod
+    def DeleteOwnFile(path: str) -> None:
+        if os.path.exists(path):
+            os.remove(path)
+
+    @staticmethod
+    def _enable_privileges() -> None:
+        token = None
+        try:
+            token = win32security.OpenProcessToken(
+                win32api.GetCurrentProcess(),
+                win32security.TOKEN_ADJUST_PRIVILEGES | win32security.TOKEN_QUERY,
+            )
+            for name in (win32security.SE_RESTORE_NAME, win32security.SE_BACKUP_NAME):
+                try:
+                    # noinspection PyTypeChecker
+                    luid = win32security.LookupPrivilegeValue(None, name)
+                    # noinspection PyTypeChecker
+                    win32security.AdjustTokenPrivileges(
+                        token, False, [(luid, win32security.SE_PRIVILEGE_ENABLED)]
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            if token is not None:
+                # noinspection PyUnresolvedReferences
+                token.Close()
+
+    @staticmethod
+    def _owner_sid_string(path: str) -> str:
+        security = win32security.GetFileSecurity(
+            path, win32security.OWNER_SECURITY_INFORMATION
+        )
+        owner = security.GetSecurityDescriptorOwner()
+        return win32security.ConvertSidToStringSid(owner)
+
+    @staticmethod
+    def _is_reparse(path: str) -> bool:
+        try:
+            attrs = win32api.GetFileAttributes(path)
+        except Exception:
+            return False
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+
+    @staticmethod
+    def _is_admin_or_system_owner(owner: str) -> bool:
+        return owner in (SID_ADMINISTRATORS, SID_LOCAL_SYSTEM)
+
+    @staticmethod
+    def _convert_sddl(sddl: str) -> int:
+        sd = ctypes.c_void_p()
+        _bool_api(
+            _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl, 1, ctypes.byref(sd), None
+            )
+        )
+        return int(sd.value or 0)
+
+    @staticmethod
+    def _set_sd(path: str, sd: int) -> None:
+        _bool_api(
+            _advapi32.SetFileSecurityW(
+                path,
+                OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+                ctypes.c_void_p(sd),
+            )
+        )
+
+    @staticmethod
+    def _directory_with_acl(path: str, readable: bool) -> None:
+        if os.path.exists(path):
+            if Store._is_reparse(path):
+                raise OSError("工具数据目录不能是链接或重解析目录。")
+            if not os.path.isdir(path):
+                raise OSError("工具数据目录路径不是目录。")
+            owner = Store._owner_sid_string(path)
+            if not Store._is_admin_or_system_owner(owner):
+                raise OSError("工具数据目录不由管理员或系统拥有，未使用该目录。")
+
+        sddl = "O:BA" + "D:P" + "(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+        if readable:
+            sddl += "(A;OICI;0x1200A9;;;AU)"
+
+        Store._enable_privileges()
+        sd = Store._convert_sddl(sddl)
+        if not sd:
+            raise _win32_error()
+        try:
+            if not os.path.exists(path):
+                sa = SECURITY_ATTRIBUTES()
+                sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+                sa.lpSecurityDescriptor = ctypes.c_void_p(sd)
+                sa.bInheritHandle = False
+                if not _kernel32.CreateDirectoryW(path, ctypes.byref(sa)):
+                    create_error = ctypes.get_last_error()
+                    if not (create_error == 183 and os.path.isdir(path)):
+                        raise ctypes.WinError(create_error)
+            Store._set_sd(path, sd)
+        finally:
+            _kernel32.LocalFree(ctypes.c_void_p(sd))
+
+        if Store._is_reparse(path):
+            raise OSError("数据目录检查未通过。")
+        owner2 = Store._owner_sid_string(path)
+        if not Store._is_admin_or_system_owner(owner2):
+            raise OSError("数据目录所有者检查未通过。")
+
+    @staticmethod
+    def Prepare() -> None:
+        Store._directory_with_acl(Store.Root, readable=True)
+        for child in ("jobs", "state"):
+            Store._directory_with_acl(Store.At(child), readable=False)
+        Store._directory_with_acl(Store.At("results"), readable=True)
+
+    @staticmethod
+    def BuildCommand(args: list[str]) -> list[str]:
+        if IS_FROZEN:
+            return [PROGRAM_FILE] + args
+        return [sys.executable, SCRIPT_PATH] + args
+
+class FreshProbe:
+    @staticmethod
+    def Child(output: str) -> None:
+        status, raw = _uuid_create_sequential()
+        node = raw[10:16]
+        data = status.to_bytes(4, "little", signed=True) + node
+        try:
+            protected = Store.Protect(data)
+            with open(output, "wb") as stream:
+                stream.write(protected)
+        finally:
+            data = b"\x00" * len(data)
+            raw = b"\x00" * len(raw)
+
+    @staticmethod
+    def Run() -> Sample:
+        if Store.SystemUser():
+            text = os.path.join(Store.At("jobs"), _new_guid() + ".probe.bin")
+        else:
+            fd, text = tempfile.mkstemp(prefix="GTAOSessionHostLocker-", suffix=".tmp")
+            os.close(fd)
+        try:
+            cmd = Store.BuildCommand(["--probe-encrypted", text])
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+                close_fds=True,
+            )
+            try:
+                exit_code = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                raise TimeoutError("本工具的来源读取子进程超时，未重复读取。")
+            if exit_code != 0:
+                raise InvalidOperationError(f"来源读取子进程未完成，退出码：{exit_code}")
+
+            try:
+                if os.path.getsize(text) > 4096:
+                    raise OSError("来源读取结果格式不正确。")
+                with open(text, "rb") as stream:
+                    protected = stream.read()
+            except FileNotFoundError:
+                raise InvalidOperationError("来源读取子进程未完成，退出码：0")
+
+            data = Store.Unprotect(protected)
+            try:
+                if len(data) != 10:
+                    raise OSError("来源读取结果长度不正确。")
+                status = int.from_bytes(data[:4], "little", signed=True)
+                return Sample(status, bytes(data[4:10]))
+            finally:
+                data = b"\x00" * len(data)
+        finally:
+            Store.DeleteOwnFile(text)
+
+class WindowsPlatform:
+    def __init__(self) -> None:
+        self._source_context: Optional["UuidSeedServiceContext"] = None
+
+    @property
+    def IsSystem(self) -> bool:
+        return Store.SystemUser()
+
+    @property
+    def GameRunning(self) -> bool:
+        return Store.GameRunning()
+
+    @property
+    def _state_file(self) -> str:
+        return os.path.join(Store.At("state"), "source-backup.bin")
+
+    def ReadFresh(self) -> Sample:
+        return FreshProbe.Run()
+
+    def MakeNode(self, target: int) -> bytes:
+        return SourceHash.Find(target)
+
+    def SetSeed(self, node: bytes) -> int:
+        if node is None or len(node) != 6:
+            raise ArgumentError("来源长度必须为六字节。")
+        if self._source_context is None:
+            self._source_context = UuidSeedServiceContext({})
+        return self._source_context.SetSeed(node)
+
+    def Load(self) -> Optional[SavedState]:
+        if not os.path.exists(self._state_file):
+            return None
+        if os.path.getsize(self._state_file) > 8192:
+            raise OSError("来源备份大小不正确，未覆盖。")
+        with open(self._state_file, "rb") as stream:
+            protected = stream.read()
+        raw = Store.Unprotect(protected)
+        try:
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                state = SavedState.FromJsonDict(obj)
+                state.Validate()
+                return state
+            except InvalidOperationError:
+                raise
+            except (ValueError, TypeError, AttributeError, KeyError, UnicodeError) as error:
+                raise InvalidOperationError("来源备份格式不正确，未覆盖。") from error
+        finally:
+            raw = b"\x00" * len(raw)
+
+    def Save(self, state: SavedState) -> None:
+        state.Validate()
+        data = _json_text(state).encode("utf-8")
+        protected = Store.Protect(data)
+        text = os.path.join(Store.At("state"), _new_guid() + ".tmp")
+        try:
+            with open(text, "xb") as stream:
+                stream.write(protected)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(text, self._state_file)
+        finally:
+            Store.DeleteOwnFile(text)
+
+    def Dispose(self) -> None:
+        if self._source_context is not None:
+            self._source_context.Dispose()
+            self._source_context = None
+
+    def __enter__(self) -> "WindowsPlatform":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.Dispose()
+
+class UuidSeedServiceContext:
+    def __init__(self, evidence: dict[str, Any]) -> None:
+        self.evidence = evidence
+        self._duplicate: Any = None
+        self._calls = 0
+        if not Store.SystemUser():
+            raise InvalidOperationError("Source helper must run as SYSTEM.")
+
+        scm = service = process = token = 0
+        ok = False
+        try:
+            scm = _require_handle(
+                _advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+            )
+            service = _require_handle(
+                _advapi32.OpenServiceW(scm, SERVICE_NAME, SERVICE_QUERY_STATUS)
+            )
+            status = _query_service_status(service)
+            if status.dwCurrentState != SERVICE_RUNNING or status.dwProcessId == 0:
+                raise InvalidOperationError("Source-manager service is not running.")
+
+            process = _require_handle(
+                _kernel32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION, False, status.dwProcessId
+                )
+            )
+            image = _query_process_image(process)
+            expected = os.path.join(SYSTEM32, "svchost.exe")
+            if os.path.normcase(os.path.abspath(image)) != os.path.normcase(
+                os.path.abspath(expected)
+            ):
+                raise InvalidOperationError("Source-manager process path mismatch.")
+
+            creation = _get_process_creation_time(process)
+            status2 = _query_service_status(service)
+            if (
+                status2.dwCurrentState != SERVICE_RUNNING
+                or status2.dwProcessId != status.dwProcessId
+            ):
+                raise InvalidOperationError(
+                    "Source-manager process changed during binding."
+                )
+
+            self.evidence["bound_service_pid"] = int(status.dwProcessId)
+            self.evidence["bound_service_process_created_UTC"] = creation.astimezone(
+                _datetime.timezone.utc
+            ).isoformat()
+
+            token_handle = wintypes.HANDLE(0)
+            _bool_api(
+                _advapi32.OpenProcessToken(
+                    process, TOKEN_QUERY | TOKEN_DUPLICATE, ctypes.byref(token_handle)
+                )
+            )
+            token = int(token_handle.value or 0)
+
+            duplicate_handle = wintypes.HANDLE(0)
+            _bool_api(
+                _advapi32.DuplicateTokenEx(
+                    token,
+                    TOKEN_IMPERSONATE | TOKEN_QUERY,
+                    None,
+                    SECURITY_IMPERSONATION,
+                    TOKEN_IMPERSONATION,
+                    ctypes.byref(duplicate_handle),
+                )
+            )
+            self._duplicate = int(duplicate_handle.value or 0)
+
+            member = _check_token_membership(self._duplicate, SERVICE_SID)
+            self.evidence["required_service_sid_enabled"] = bool(member)
+            if not member:
+                raise InvalidOperationError(
+                    "Bound token lacks the required enabled source-manager SID."
+                )
+            ok = True
+        finally:
+            if token:
+                self.evidence["original_service_token_closed"] = _close_handle(token)
+            if process:
+                self.evidence["service_process_handle_closed"] = _close_handle(process)
+            if service:
+                self.evidence["service_handle_closed"] = _close_service_handle(service)
+            if scm:
+                self.evidence["SCM_handle_closed"] = _close_service_handle(scm)
+            if not ok:
+                self.Dispose()
+
+    @property
+    def SetterCalls(self) -> int:
+        return self._calls
+
+    def SetSeed(self, node: bytes) -> int:
+        if not self._duplicate:
+            raise InvalidOperationError("UuidSeedServiceContext")
+        if node is None or len(node) != 6:
+            raise ArgumentError("Source must have six bytes.")
+        _bool_api(_advapi32.ImpersonateLoggedOnUser(self._duplicate))
+        self.evidence["thread_impersonations"] = self._calls + 1
+        try:
+            self._calls += 1
+            self.evidence["source_setter_calls"] = self._calls
+            status = _nt_set_uuid_seed(node)
+            self.evidence[f"native_status_{self._calls}"] = _format_ntstatus(status)
+            return status
+        finally:
+            reverted = bool(_advapi32.RevertToSelf())
+            self.evidence["last_thread_revert_ok"] = reverted
+            if not reverted:
+                _fail_fast()
+            self.evidence["returned_to_SYSTEM"] = Store.SystemUser()
+
+    def Dispose(self) -> None:
+        if self._duplicate:
+            self.evidence["duplicate_token_closed"] = _close_handle(self._duplicate)
+            self._duplicate = None
+
+class Workflow:
+    @staticmethod
+    def Run(p: IPlatform, action: str, mode: str) -> Outcome:
+        if not p.IsSystem:
+            raise InvalidOperationError(
+                "设置来源须由本工具的一次性 SYSTEM 辅助任务执行。"
+            )
+        if p.GameRunning:
+            raise InvalidOperationError("请先正常退出 GTA，再应用或恢复系统来源。")
+        if action not in ("apply", "restore"):
+            raise ArgumentError("未知操作。")
+        if action == "apply" and mode not in ("prefer", "avoid"):
+            raise ArgumentError("未知档位。")
+
+        saved = p.Load()
+        if saved is not None:
+            saved.Validate()
+        sample = p.ReadFresh()
+        sample.RequireValid()
+
+        if action == "restore":
+            if saved is None or not saved.Active:
+                return Outcome.Create(
+                    "NO_ACTIVE_OVERRIDE", "没有需要恢复的设置。", True, sample, saved
+                )
+            if SourceHash.Equal(sample.Node, saved.Original):
+                saved.Active = False
+                p.Save(saved)
+                return Outcome.Create(
+                    "ALREADY_ORIGINAL", "当前已是原来源，未再次设置。", True, sample, saved
+                )
+            if not saved.Matches(sample.Node):
+                return Outcome.Create(
+                    "EXTERNALLY_CHANGED",
+                    "系统来源已由其他途径更换，本工具未覆盖当前值。原备份保留。",
+                    False,
+                    sample,
+                    saved,
+                )
+            native = p.SetSeed(saved.Original)
+            sample2 = p.ReadFresh()
+            good = (
+                native >= 0
+                and sample2.Status == 0
+                and SourceHash.Equal(sample2.Node, saved.Original)
+            )
+            if good:
+                saved.Active = False
+                p.Save(saved)
+            outcome = Outcome.Create(
+                "RESTORED" if good else "RESTORE_UNCONFIRMED",
+                "原设置已恢复。" if good else "恢复尚未确认；原来源备份保留，请查看记录。",
+                good,
+                sample2,
+                saved,
+            )
+            outcome.NativeStatus = _format_ntstatus(native)
+            return outcome
+
+        target = 1 if mode == "prefer" else 0xFFFFFFFE
+        if SourceHash.Compute(sample.Node, 0) == target:
+            return Outcome.Create(
+                "ALREADY_MATCHES", "当前已是所选档位。", True, sample, saved
+            )
+
+        array = p.MakeNode(target)
+        if (
+            array is None
+            or len(array) != 6
+            or SourceHash.Compute(array, 0) != target
+        ):
+            raise InvalidOperationError("合成来源没有通过档位校验，未修改系统。")
+
+        new_state = SavedState(
+            Active=True,
+            Mode=mode,
+            Original=(
+                bytes(saved.Original)
+                if saved is not None
+                and saved.Active
+                and saved.Original is not None
+                else bytes(sample.Node)
+            ),
+            Before=bytes(sample.Node),
+            Desired=bytes(array),
+        )
+        p.Save(new_state)
+        native = p.SetSeed(array)
+        sample3: Optional[Sample] = None
+        try:
+            sample3 = p.ReadFresh()
+        except Exception:
+            sample3 = None
+
+        if (
+            native >= 0
+            and sample3 is not None
+            and sample3.Status == 0
+            and SourceHash.Equal(sample3.Node, array)
+        ):
+            outcome = Outcome.Create(
+                "APPLIED", "档位已应用。可以正常启动游戏。", True, sample3, new_state
+            )
+            outcome.NativeStatus = _format_ntstatus(native)
+            return outcome
+
+        if (
+            sample3 is not None
+            and sample3.Status == 0
+            and sample3.Node is not None
+            and len(sample3.Node) == 6
+            and not SourceHash.Equal(sample3.Node, sample.Node)
+            and not SourceHash.Equal(sample3.Node, array)
+        ):
+            outcome = Outcome.Create(
+                "APPLY_FAILED_RECOVERY_PENDING",
+                "核对时来源已变化，未再次覆盖。原设置备份已保留。",
+                False,
+                sample3,
+                new_state,
+            )
+            outcome.NativeStatus = _format_ntstatus(native)
+            return outcome
+
+        unchanged = (
+            native < 0
+            and sample3 is not None
+            and sample3.Status == 0
+            and SourceHash.Equal(sample3.Node, sample.Node)
+        )
+        restored = unchanged
+        sample4 = sample3
+        if not unchanged:
+            try:
+                rollback = p.SetSeed(sample.Node)
+                sample4 = p.ReadFresh()
+                restored = (
+                    rollback >= 0
+                    and sample4.Status == 0
+                    and SourceHash.Equal(sample4.Node, sample.Node)
+                )
+            except Exception:
+                sample4 = None
+                restored = False
+
+        if restored:
+            if saved is not None:
+                p.Save(saved)
+            else:
+                new_state.Active = False
+                p.Save(new_state)
+
+        outcome = Outcome.Create(
+            "APPLY_FAILED_RESTORED" if restored else "APPLY_FAILED_RECOVERY_PENDING",
+            (
+                "档位未通过核对，已确认保持或恢复操作前来源。"
+                if restored
+                else "档位未通过核对，恢复尚未确认；已保留原来源备份。"
+            ),
+            False,
+            sample4,
+            new_state,
+        )
+        outcome.NativeStatus = _format_ntstatus(native)
+        return outcome
+
+class Jobs:
+    @staticmethod
+    def PublicResult(operation_id: str) -> str:
+        return os.path.join(Store.At("results"), Store.Id(operation_id) + ".json")
+
+    @staticmethod
+    def _private(operation_id: str, suffix: str) -> str:
+        return os.path.join(Store.At("jobs"), Store.Id(operation_id) + suffix)
+
+    @staticmethod
+    def _error(error: BaseException) -> Outcome:
+        return Outcome(Status="ERROR", Message=str(error), Success=False)
+
+    @staticmethod
+    def _task_command(operation_id: str) -> tuple[str, str]:
+        if IS_FROZEN:
+            return os.path.abspath(PROGRAM_FILE), f"--system-job {operation_id}"
+        return sys.executable, subprocess.list2cmdline(
+            [os.path.abspath(SCRIPT_PATH), "--system-job", operation_id]
+        )
+
+    @staticmethod
+    def _b64_utf8(value: str) -> str:
+        return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def _powershell_executable() -> str:
+        exe = os.path.join(
+            SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe"
+        )
+        if not os.path.exists(exe):
+            raise InvalidOperationError(
+                "找不到 Windows PowerShell，无法操作计划任务。"
+            )
+        return exe
+
+    @staticmethod
+    def _run_powershell(script: str) -> None:
+        exe = Jobs._powershell_executable()
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        try:
+            completed = subprocess.run(
+                [
+                    exe,
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    encoded,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("计划任务 PowerShell 操作超时。")
+        if completed.returncode != 0:
+            raw = completed.stderr or completed.stdout or b""
+            detail = ""
+            if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                detail = raw.decode("utf-16", errors="replace")
+            elif b"\x00" in raw[:64]:
+                detail = raw.decode("utf-16-le", errors="replace")
+            else:
+                for encoding in ("utf-8", "mbcs"):
+                    try:
+                        detail = raw.decode(encoding)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if not detail:
+                    detail = raw.decode("mbcs", errors="replace")
+            detail = re.sub(r"<[^>]+>", " ", detail)
+            detail = " ".join(detail.split())
+            if len(detail) > 800:
+                detail = detail[:800] + "..."
+            raise InvalidOperationError(
+                f"计划任务操作失败（PowerShell 退出码 {completed.returncode}）。{detail}"
+            )
+
+    @staticmethod
+    def _ps_header() -> list[str]:
+        return [
+            "trap { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+            "$ErrorActionPreference = 'Stop'",
+            "$ProgressPreference = 'SilentlyContinue'",
+            "$WarningPreference = 'SilentlyContinue'",
+        ]
+
+    @staticmethod
+    def _ps_task_name(task_name: str) -> str:
+        return (
+            "$taskName = [Text.Encoding]::UTF8.GetString("
+            "[Convert]::FromBase64String('"
+            + Jobs._b64_utf8(task_name)
+            + "'))"
+        )
+
+    @staticmethod
+    def _ps_connect() -> list[str]:
+        return [
+            "$svc = New-Object -ComObject Schedule.Service",
+            "$svc.Connect()",
+            "$folder = $svc.GetFolder('\\')",
+        ]
+
+    @staticmethod
+    def _register_task(
+        task_name: str, action_path: str, action_args: str
+    ) -> None:
+        lines = Jobs._ps_header()
+        lines.append(Jobs._ps_task_name(task_name))
+        lines.append(
+            "$actionPath = [Text.Encoding]::UTF8.GetString("
+            "[Convert]::FromBase64String('"
+            + Jobs._b64_utf8(action_path)
+            + "'))"
+        )
+        lines.append(
+            "$actionArgs = [Text.Encoding]::UTF8.GetString("
+            "[Convert]::FromBase64String('"
+            + Jobs._b64_utf8(action_args)
+            + "'))"
+        )
+        lines.extend(Jobs._ps_connect())
+        lines.extend(
+            [
+                "$task = $svc.NewTask(0)",
+                "$task.RegistrationInfo.Description = "
+                "'GTAOSessionHostLocker: one explicit Windows UUID source operation; no game injection.'",
+                "$task.Principal.UserId = 'SYSTEM'",
+                "$task.Principal.LogonType = 5",
+                "$task.Principal.RunLevel = 1",
+                "$task.Settings.Enabled = $true",
+                "$task.Settings.Hidden = $true",
+                "$task.Settings.AllowDemandStart = $true",
+                "$task.Settings.DisallowStartIfOnBatteries = $false",
+                "$task.Settings.StopIfGoingOnBatteries = $false",
+                "$task.Settings.ExecutionTimeLimit = 'PT1M'",
+                "$action = $task.Actions.Create(0)",
+                "$action.Path = $actionPath",
+                "$action.Arguments = $actionArgs",
+                "$folder.RegisterTaskDefinition("
+                "$taskName, $task, 2, 'SYSTEM', $null, 5, $null) | Out-Null",
+            ]
+        )
+        Jobs._run_powershell("\n".join(lines))
+
+    @staticmethod
+    def _run_task(task_name: str) -> None:
+        lines = Jobs._ps_header()
+        lines.append(Jobs._ps_task_name(task_name))
+        lines.extend(Jobs._ps_connect())
+        lines.extend(
+            [
+                "$task = $folder.GetTask($taskName)",
+                "$task.Run($null) | Out-Null",
+            ]
+        )
+        Jobs._run_powershell("\n".join(lines))
+
+    @staticmethod
+    def _delete_task(task_name: str) -> None:
+        lines = Jobs._ps_header()
+        lines.append(Jobs._ps_task_name(task_name))
+        lines.extend(Jobs._ps_connect())
+        lines.append("$folder.DeleteTask($taskName, 0)")
+        Jobs._run_powershell("\n".join(lines))
+
+    @staticmethod
+    def SystemJob(raw_id: str) -> int:
+        operation_id = Store.Id(raw_id)
+        outcome: Optional[Outcome] = None
+        mutex: Any = None
+        owned = False
+        try:
+            if not Store.SystemUser():
+                raise InvalidOperationError("辅助任务没有 SYSTEM 身份，未执行设置。")
+
+            mutex = _kernel32.CreateMutexW(None, False, MUTEX_NAME)
+            if not mutex:
+                raise _win32_error()
+
+            wait = _kernel32.WaitForSingleObject(mutex, 0)
+            if wait in (WAIT_OBJECT_0, WAIT_ABANDONED):
+                owned = True
+            elif wait == WAIT_TIMEOUT:
+                raise InvalidOperationError(
+                    "本工具已有来源操作进行中，请先查看上一操作的结果。"
+                )
+            else:
+                raise _win32_error()
+
+            request_path = Jobs._private(operation_id, ".request.json")
+            with open(request_path, "r", encoding="utf-8") as stream:
+                request = Request.FromJsonDict(json.load(stream))
+            with WindowsPlatform() as platform:
+                outcome = Workflow.Run(platform, request.Action or "", request.Mode or "")
+        except Exception as error:
+            outcome = Jobs._error(error)
+        finally:
+            if owned and mutex:
+                try:
+                    _kernel32.ReleaseMutex(mutex)
+                except Exception:
+                    pass
+            if mutex:
+                _close_handle(mutex)
+
+        if outcome is None:
+            outcome = Outcome(Status="ERROR", Message="操作未完成。", Success=False)
+        Store.WriteJson(Jobs._private(operation_id, ".result.json"), outcome)
+        return 0 if outcome.Success else 1
+
+    @staticmethod
+    def Admin(action: str, mode: str, raw_id: str) -> int:
+        operation_id = Store.Id(raw_id)
+        task_name = "GTAOSessionHostLocker-" + operation_id
+        private_result = Jobs._private(operation_id, ".result.json")
+        private_request = Jobs._private(operation_id, ".request.json")
+
+        outcome: Optional[Outcome] = None
+        flag = False
+        flag2 = True
+        result_consumed = False
+
+        try:
+            if not Store.Administrator():
+                raise InvalidOperationError("未取得管理员授权。")
+            if Store.GameRunning():
+                raise InvalidOperationError("请先正常退出 GTA，再应用或恢复来源。")
+            if action not in ("apply", "restore"):
+                raise ArgumentError("未知操作。")
+            if action == "apply" and mode not in ("prefer", "avoid"):
+                raise ArgumentError("未知档位。")
+
+            Store.Prepare()
+
+            Store.WriteJson(
+                private_request, Request(Action=action, Mode=mode)
+            )
+
+            action_path, action_args = Jobs._task_command(operation_id)
+            Jobs._register_task(task_name, action_path, action_args)
+            flag = True
+            Jobs._run_task(task_name)
+
+            started = time.perf_counter()
+            while (
+                not os.path.exists(private_result)
+                and time.perf_counter() - started < TASK_RESULT_TIMEOUT_SECONDS
+            ):
+                time.sleep(0.15)
+            if not os.path.exists(private_result):
+                raise TimeoutError(
+                    "系统任务未及时回报。状态待核对，未标记应用成功；请勿连续应用。来源备份保留。"
+                )
+            with open(private_result, "r", encoding="utf-8") as stream:
+                outcome = Outcome.FromJsonDict(json.load(stream))
+            result_consumed = True
+        except Exception as error:
+            outcome = Jobs._error(error)
+        finally:
+            if flag:
+                if not result_consumed:
+                    flag2 = False
+                else:
+                    try:
+                        Jobs._delete_task(task_name)
+                    except Exception:
+                        flag2 = False
+
+        if outcome is None:
+            outcome = Outcome(Status="ERROR", Message="操作未完成。", Success=False)
+        outcome.TaskRemoved = flag2
+        outcome.TaskName = None if flag2 else task_name
+        if not flag2:
+            outcome.Message = (
+                (outcome.Message or "")
+                + " 一次性任务尚未确认清理，任务名："
+                + task_name
+            )
+
+        if os.path.isdir(Store.At("results")):
+            Store.WriteJson(Jobs.PublicResult(operation_id), outcome)
+
+        if result_consumed:
+            Store.DeleteOwnFile(private_request)
+            Store.DeleteOwnFile(private_result)
+
+        return 0 if outcome.Success else 1
+
+    @staticmethod
+    def Launch(action: str, mode: str) -> Outcome:
+        if Store.GameRunning():
+            raise InvalidOperationError(
+                "请先正常退出 GTA；本工具不会在游戏运行期间应用或恢复来源。"
+            )
+        if not Store.Administrator():
+            raise InvalidOperationError("未取得管理员授权。")
+        operation_id = _new_guid()
+        exit_code = Jobs.Admin(action, mode, operation_id)
+        result_path = Jobs.PublicResult(operation_id)
+        if not os.path.exists(result_path):
+            raise InvalidOperationError(
+                f"辅助任务未产生完成记录（退出码 {exit_code}），未确认来源操作成功。"
+            )
+        with open(result_path, "r", encoding="utf-8") as stream:
+            return Outcome.FromJsonDict(json.load(stream))
+
+
+def _run_session_host_helper(args):
+    helper_modes = ("--probe-encrypted", "--system-job", "--admin")
+    if not args or args[0] not in helper_modes:
+        return None
+    try:
+        if len(args) == 2 and args[0] == "--probe-encrypted":
+            FreshProbe.Child(args[1])
+            return 0
+        if len(args) == 2 and args[0] == "--system-job":
+            return Jobs.SystemJob(args[1])
+        if len(args) == 4 and args[0] == "--admin":
+            return Jobs.Admin(args[1], args[2], args[3])
+    except Exception as error:
+        print(f"[脚本主机] 辅助模式失败: {error}")
+        return 1
+    return 1
+
 def main():
+    helper_code = _run_session_host_helper(sys.argv[1:])
+    if helper_code is not None:
+        sys.exit(helper_code)
     import ctypes
     clean_temp_dir()
     ensure_persistent_cache()
@@ -4129,8 +6234,9 @@ def main():
     QApplication.setQuitOnLastWindowClosed(False)
     if sys.platform == "win32":
         import ctypes
+        shell32: Any = ctypes.windll.shell32
         try:
-            if not ctypes.windll.shell32.IsUserAnAdmin():
+            if not shell32.IsUserAnAdmin():
                 QMessageBox.critical(None, "错误",
                                      "本程序需要管理员权限才能正常工作！\n\n"
                                      "请右键点击程序，选择\"以管理员身份运行\"。")
@@ -4150,7 +6256,8 @@ def main():
                 app.setWindowIcon(QIcon(fallback))
     if sys.platform == "win32":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GTA5_RDR2_Network_Monitor")
+            shell32 = ctypes.windll.shell32
+            shell32.SetCurrentProcessExplicitAppUserModelID("GTA5_RDR2_Network_Monitor")
         except:
             pass
     window = MainWindow()
